@@ -1140,3 +1140,30 @@ a model that closes by itself (`Step::Closed`) changes nothing (the invariant `b
 state); `max_tokens` exhaustion in pass 1 skips the force. The on-card check is one
 `thinking_budget_tokens` chat request with `--reasoning-budget` off: the answer must contain the
 forced close and continue after it.
+
+### 21.1 Implementation (shipped)
+
+`mini_worker/job.rs` split along the pass seam: `job.rs` keeps `gen_one`, `deliver`, the budget
+helpers and the tests (328 lines); `job/pass.rs` is the pass itself (`PassOut` + `run`, ~250).
+The pass borrows the sink (`&mut Box<dyn Sink>`), so a gpu error stops the pass with `Err` and
+`gen_one` answers the job — `pass_stop!` mirrors the old `gpu_stop!` for the owned sink. Three
+differences from the Qwen4 `budget::run` worth recording:
+
+1. **The forced close is delivered before pass 2, not after pass 1's loop** — pass 2 re-feeds it
+   as *prompt*, which never streams, so the sink would never see it otherwise. `budget::run`
+   streams the close from the second run's callback instead; same wire order, different plumbing.
+2. **A ctx guard for the re-feed**: pass 1's admission (`prompt + max_tokens <= ctx`) does not
+   see the forced tokens, so `prompt2.len() + rest > ctx` skips pass 2 — the block still closes,
+   the answer just ends there. Without it the re-feed could write past the KV layer stride.
+3. **The grid-image rejection moved to admission** (`canvas_pos.is_none()` answered before the
+   first pass): the pass's prompt loop keeps a defensive `_` arm, but the answer-and-continue
+   behaviour (job answered, worker alive) now happens in `gen_one`, where the sink is owned.
+
+Pass 2's RNG restarts at the request seed — aligned exactly like any resumed request (the
+restore skips `b` draws), so the continuation is a deterministic function of the seed, prompt and
+budget. `budget_forces` + `cut_to_think` carry the `budget::run` gate and cut, unit-tested
+(5 tests: spent forces, self-close changes nothing, exhaustion skips, stopped sink / cancel
+never force, the cut keeps think + close). Server lib: 74 tests.
+
+**On-card check pending**: one chat request with `thinking_budget_tokens` (server with
+`--reasoning-budget` off) — the answer must contain the forced close and continue after it.

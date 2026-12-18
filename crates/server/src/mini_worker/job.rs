@@ -1,9 +1,12 @@
 //! One generation: reset, the tower's rows, the prompt, then rounds (or steps) streamed to the
-//! sink. Penalties and the think budget live here — the engine takes the [`SampleParams`] as given.
+//! sink (the pass itself lives in [`pass`]). Penalties live here — the engine takes the
+//! [`SampleParams`] as given. A spent think budget runs two passes (item 2): the first cuts at
+//! the think block, the second continues from the forced close, resuming from the first pass's
+//! cache snapshot.
 
 use super::Shop;
 use crate::budget::Track;
-use crate::worker::{Failure, GenStats, ImagePixels, Job, Sink};
+use crate::worker::{Failure, GenStats, Job, Sink};
 use engine::sample::{Mt19937, SampleParams, MAX_HIST};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -34,8 +37,6 @@ pub(super) fn deliver(
         s.predicted_total += toks.len() as u64;
     });
     match track.as_mut() {
-        // v1: the budget ends the generation here — the forced close of a second generation
-        // (the Qwen4 worker's `stage_done`) is not wired yet
         Some(tr) => {
             let (k, stop) = tr.step(toks);
             think.extend_from_slice(&toks[..k]);
@@ -46,13 +47,13 @@ pub(super) fn deliver(
     }
 }
 
-/// A gpu error: answer the job with it and stop the worker.
-macro_rules! gpu_stop {
+/// A failed pass: answer the job with it (the sink is owned here — [`pass`] borrows it) and stop
+/// the worker.
+macro_rules! pass_stop {
     ($e:expr, $sink:expr) => {
         match $e {
             Ok(v) => v,
-            Err(e) => {
-                let f = crate::engine_worker::failure(e);
+            Err(f) => {
                 $sink.finish(Err(f.clone()));
                 return Err(f);
             }
@@ -60,8 +61,33 @@ macro_rules! gpu_stop {
     };
 }
 
+// the pass module follows the macro on purpose: `gpu_stop!` is in its textual scope
+mod pass;
+
+/// The think budget's second-pass gate (item 2, mirroring [`crate::budget::run`]): force the close
+/// and continue only when the budget ran out, the sink still takes tokens, the forced tokens fit
+/// under `max_tokens` and the job is not cancelled.
+fn budget_forces(
+    spent: bool,
+    sink_stopped: bool,
+    sent: usize,
+    max_tokens: usize,
+    cancelled: bool,
+) -> bool {
+    spent && !sink_stopped && sent < max_tokens && !cancelled
+}
+
+/// The spent budget's cut (item 2): the generation ends at the think block and the forced close
+/// joins it — what [`crate::budget::run`] does before its second run.
+fn cut_to_think(generated: &mut Vec<u32>, think: &[u32], forced: &[u32]) {
+    generated.truncate(think.len());
+    generated.extend_from_slice(forced);
+}
+
 /// One generation: reset, the tower's rows, the prompt, then rounds (or steps) streamed to the
-/// sink. `Err` = the engine cannot go on; the job is answered here either way.
+/// sink. A spent think budget gets a second pass (item 2): the forced close, then the answer
+/// continues from the first pass's snapshot. `Err` = the engine cannot go on; the job is answered
+/// here either way.
 pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> {
     let Job {
         req,
@@ -91,6 +117,13 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
         )));
         return Ok(());
     }
+    // the MiniCPM worker takes canvas images only; a grid image is answered, not fed
+    if req.images.iter().any(|im| im.canvas_pos.is_none()) {
+        sink.finish(Err(Failure::Internal(
+            "a grid image reached the MiniCPM worker".into(),
+        )));
+        return Ok(());
+    }
     let mut params = SampleParams {
         temp: req.sampling.temp,
         top_k: req.sampling.top_k,
@@ -101,14 +134,6 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
         present: req.sampling.present,
         n_hist: req.sampling.last_n.min(MAX_HIST as u32),
         ..SampleParams::bench()
-    };
-    let mut rng = Mt19937::new(seed);
-    // the recent-token history the penalties see (prompt + generation; the pad cells carry no
-    // token of interest and stay out)
-    let mut hist: Vec<u32> = Vec::with_capacity(req.prompt.len());
-    let fresh = |params: &mut SampleParams, rng: &mut Mt19937, hist: &[u32]| {
-        params.rnd = rng.uniform();
-        set_hist(params, hist);
     };
     shop.driver.reset_stats();
     // the tower's rows first: a cache miss encodes, a hit is the cache
@@ -123,28 +148,6 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
             Err(e) => return Err(e),
         },
     };
-    // a fresh sequence: the M-RoPE table back to the text identity, the caches empty
-    gpu_stop!(shop.driver.reset(), sink);
-    // the prefix cache (phase 8, item 8): a text-only request resumes from the last conversation's
-    // snapshot — the cells it already decoded are not fed again (research/01 §15)
-    let resume = if req.images.is_empty() {
-        shop.cache.plan(&req.prompt)
-    } else {
-        None
-    };
-    let cache_n = match resume.as_ref() {
-        Some(r) => {
-            let b = gpu_stop!(shop.cache.restore(shop.g, &mut shop.driver, r), sink);
-            // the cold run drew one uniform per prompt step and seeded the penalty history with
-            // every prompt token; skip the same draws so both streams stay aligned
-            for _ in 0..b {
-                rng.uniform();
-            }
-            hist.extend_from_slice(&req.prompt[..b as usize]);
-            b
-        }
-        None => 0,
-    };
     crate::hud::update(&shop.hud, |s| {
         s.phase = crate::hud::Phase::Prefill;
         s.error = None;
@@ -153,174 +156,106 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
         s.req_prompt = req.prompt.len() as u64;
         s.prompt_total += req.prompt.len() as u64;
     });
-    // the prompt, token by token; at an image's `at` the canvas cells go in as one chunk
-    let t_prompt = Instant::now();
-    let mut cell = cache_n;
-    let mut first: Option<u32> = None;
-    let mut ii = 0usize;
-    let mut i = cache_n as usize;
-    while i < req.prompt.len() {
-        if ii < req.images.len() && req.images[ii].at == i {
-            let im = &req.images[ii];
-            let (rows_im, pos3, cell_count, next_pos) = match (&im.px, &im.canvas_pos) {
-                (
-                    ImagePixels::Canvas { plan, cfg, .. },
-                    Some(pos),
-                ) => {
-                    let n = plan.prompt_cells(cfg);
-                    // pos_0 is the chunk's spatial origin (the tiles' shared t slot); text resumes
-                    // at pos_0 + the positions the chunk consumes
-                    (
-                        rows[ii].as_slice(),
-                        pos.as_slice(),
-                        n,
-                        pos[0][0] + plan.prompt_positions() as u32,
-                    )
-                }
-                _ => {
-                    let f = Failure::Internal("a grid image reached the MiniCPM worker".into());
-                    sink.finish(Err(f));
-                    return Ok(());
-                }
-            };
-            fresh(&mut params, &mut rng, &hist);
-            gpu_stop!(
-                shop.driver.prompt_cells(i as u32, rows_im, pos3, next_pos, &params),
-                sink
-            );
-            cell = (i + cell_count) as u32;
-            // the chunk is closed by </image>, a real token at the cell after the last one
-            hist.push(vision::VISION_END);
-            fresh(&mut params, &mut rng, &hist);
-            let out = gpu_stop!(
-                shop.driver.prompt_step(vision::VISION_END, cell, &params),
-                sink
-            );
-            cell += 1;
-            first = Some(out.token);
-            i += cell_count + 1;
-            ii += 1;
-            continue;
-        }
-        let tok = req.prompt[i];
-        // the token is in context before its step's sample is penalised (as in llama-server)
-        hist.push(tok);
-        fresh(&mut params, &mut rng, &hist);
-        let out = gpu_stop!(shop.driver.prompt_step(tok, cell, &params), sink);
-        cell += 1;
-        first = Some(out.token);
-        i += 1;
-    }
-    let prompt_s = t_prompt.elapsed().as_secs_f64();
-    // the generation: the last prompt step's sample is the first generated token
+    // pass one: the think budget tracks its delivery (item 2)
     let mut track = req.think_budget.clone().map(Track::new);
     let mut think: Vec<u32> = Vec::new();
-    let mut sink_stopped = false;
-    let mut generated: Vec<u32> = Vec::new();
-    let mut sent = 0usize;
-    let mut round_ms: Vec<f32> = Vec::new();
-    let mut eog_hit = false;
-    let mut first_s = 0.0f64;
-    if let Some(t) = first {
-        if shop.stop.contains(&t) {
-            eog_hit = true;
-        } else {
-            generated.push(t);
-            first_s = t_req.elapsed().as_secs_f64();
-            if !deliver(&mut sink, &mut track, &mut think, &mut sink_stopped, &shop.hud, &[t]) {
-                sink_stopped = true;
-            }
-            sent = generated.len();
-        }
-    }
-    // the prompt boundary slot (text-only): the GDN states of the whole prompt, pending until the
-    // generation's slot commits the cache (a request that fails from here leaves the old cache).
-    // After the first token's delivery — the snapshot is host-side work on an unchanged state
-    // (no step has run since the prompt), and the cold path's TTFT must not pay for it
-    if req.images.is_empty() {
-        gpu_stop!(shop.cache.save_a(shop.g, &shop.driver, cell), sink);
-    }
-    // the generation clock starts after the snapshot: decode time measures the generation loop
-    // (the baseline's semantics — cache bookkeeping is not model throughput, and on a 7-token
-    // reply its 7.5 ms DMA was the whole difference between 291 and 220 tok/s), while the ttft
-    // (`first_s`, taken at the delivery) and the wall time still carry the stall
-    let t_gen = Instant::now();
-    while generated.len() < req.max_tokens && !sink_stopped && !eog_hit && !cancel.load(Ordering::Relaxed)
-    {
-        let anchor = *generated.last().unwrap();
-        fresh(&mut params, &mut rng, &hist);
-        if let Some(round) = gpu_stop!(shop.driver.round(anchor, cell, &params, cell), sink) {
-            round_ms.push(round.round_s as f32 * 1e3);
-            cell += round.taken.len() as u32;
-            for &t in &round.taken {
-                if shop.stop.contains(&t) {
-                    eog_hit = true;
-                    break;
-                }
-                generated.push(t);
-                hist.push(t);
-            }
-        } else {
-            let out = gpu_stop!(shop.driver.step(anchor, cell, &params), sink);
-            cell += 1;
-            if shop.stop.contains(&out.token) {
-                eog_hit = true;
-            } else {
-                generated.push(out.token);
-                hist.push(out.token);
-            }
-        }
-        if !eog_hit && generated.len() > sent {
-            if first_s == 0.0 {
-                first_s = t_req.elapsed().as_secs_f64();
-            }
-            if !deliver(
+    let mut rng = Mt19937::new(seed);
+    let mut out = pass_stop!(
+        pass::run(
+            shop,
+            &req.prompt,
+            &req.images,
+            &rows,
+            req.max_tokens,
+            t_req,
+            &mut params,
+            &mut rng,
+            &mut track,
+            &mut think,
+            &mut sink,
+            &cancel,
+        ),
+        sink
+    );
+    // the think budget (item 2, research/01 §21): the budget ran out before `</think>` — cut the
+    // generation at the think block, deliver the forced close and continue from them. Text only:
+    // an image request keeps the v1 cut. Pass two re-feeds prompt+think+forced as its prompt and
+    // resumes from pass one's snapshot (the prefix cache), so the re-feed costs the few tokens
+    // after the boundary; its RNG restarts at the request seed, aligned like any resumed request
+    if let Some(b) = req.think_budget.as_ref() {
+        let spent = track.as_ref().is_some_and(|t| t.spent);
+        let sent = think.len() + b.forced.len();
+        if budget_forces(
+            spent,
+            out.sink_stopped,
+            sent,
+            req.max_tokens,
+            cancel.load(Ordering::Relaxed),
+        ) && req.images.is_empty()
+        {
+            cut_to_think(&mut out.generated, &think, &b.forced);
+            let mut prompt2 = Vec::with_capacity(req.prompt.len() + sent);
+            prompt2.extend_from_slice(&req.prompt);
+            prompt2.extend_from_slice(&think);
+            prompt2.extend_from_slice(&b.forced);
+            // the forced close reaches the sink now: pass two re-feeds it as prompt, which never
+            // streams. A second pass without room for its re-feed is skipped (the block still
+            // closes); the ctx admission above does not see the forced tokens
+            let mut stopped = false;
+            let feeds = deliver(
                 &mut sink,
-                &mut track,
-                &mut think,
-                &mut sink_stopped,
+                &mut None,
+                &mut Vec::new(),
+                &mut stopped,
                 &shop.hud,
-                &generated[sent..],
-            ) {
-                sink_stopped = true;
+                &b.forced,
+            );
+            let rest = req.max_tokens - sent;
+            if feeds && !stopped && prompt2.len() + rest <= shop.ctx as usize {
+                let mut rng2 = Mt19937::new(seed);
+                let p2 = pass_stop!(
+                    pass::run(
+                        shop,
+                        &prompt2,
+                        &[],
+                        &[],
+                        rest,
+                        t_req,
+                        &mut params,
+                        &mut rng2,
+                        &mut None,
+                        &mut Vec::new(),
+                        &mut sink,
+                        &cancel,
+                    ),
+                    sink
+                );
+                // the merge (budget::merge's shape): prompt and cache are the first pass's, the
+                // tokens and the times are both passes'; ttft stays pass one's, eog is the answer's
+                out.predicted_s += p2.predicted_s;
+                out.prompt_s += p2.prompt_s;
+                out.round_ms.extend(p2.round_ms);
+                out.generated.extend_from_slice(&p2.generated);
+                out.eog_hit = p2.eog_hit;
             }
-            sent = generated.len();
-        }
-    }
-    let predicted_s = t_gen.elapsed().as_secs_f64();
-    let total_s = t_req.elapsed().as_secs_f64();
-    // the generation boundary slot (text-only): commit the pending window columns, then snapshot
-    // the whole conversation. The token list is exactly what the engine consumed — `cell` of them:
-    // the prompt plus the generated tokens minus a last one that is only a window's pending
-    // anchor (a full round leaves its bonus token sampled but not yet committed)
-    if req.images.is_empty() {
-        gpu_stop!(shop.driver.flush(), sink);
-        let mut cached: Vec<u32> = Vec::with_capacity(cell as usize);
-        cached.extend_from_slice(&req.prompt);
-        cached.extend_from_slice(&generated);
-        if cached.len() > cell as usize {
-            cached.truncate(cell as usize);
-        }
-        if cached.len() == cell as usize {
-            gpu_stop!(shop.cache.save_b(shop.g, &shop.driver, &cached, cell), sink);
         }
     }
     let (drafted, accepted) = shop.driver.draft_counts();
     let st = GenStats {
-        prompt_n: req.prompt.len() - cache_n as usize,
-        cache_n: cache_n as usize,
-        prefix_n: resume.as_ref().map_or(0, |r| r.lcp as usize),
-        prompt_s,
-        predicted_n: generated.len(),
-        predicted_s,
+        prompt_n: req.prompt.len() - out.cache_n as usize,
+        cache_n: out.cache_n as usize,
+        prefix_n: out.prefix_n as usize,
+        prompt_s: out.prompt_s,
+        predicted_n: out.generated.len(),
+        predicted_s: out.predicted_s,
         draft_n: drafted,
         draft_n_accepted: accepted,
-        eog: eog_hit,
+        eog: out.eog_hit,
         load_s: shop.load_s,
         queue_s,
-        first_s,
-        total_s,
-        round_ms,
+        first_s: out.first_s,
+        total_s: t_req.elapsed().as_secs_f64(),
+        round_ms: out.round_ms,
         image_n: req.images.len(),
         image_encoded: encoded,
         image_s,
@@ -339,3 +274,62 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::Budget;
+
+    fn budget() -> Budget {
+        Budget {
+            n: 8,
+            end_id: 42,
+            tool_id: None,
+            forced: vec![10, 11, 12],
+        }
+    }
+
+    #[test]
+    fn a_spent_budget_forces_the_close() {
+        // 9 thinking tokens against an 8-token budget: the slice is cut at the budget and the
+        // generation stops — the second pass is allowed
+        let mut tr = Track::new(budget());
+        let (keep, stop) = tr.step(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(keep, 8);
+        assert!(stop);
+        assert!(tr.spent);
+        assert!(budget_forces(tr.spent, false, 8, 100, false));
+    }
+
+    #[test]
+    fn a_self_close_changes_nothing() {
+        // `</think>` inside the budget: the block closed itself, no forcing
+        let mut tr = Track::new(budget());
+        let (keep, stop) = tr.step(&[1, 2, 42, 3]);
+        assert_eq!(keep, 4);
+        assert!(!stop);
+        assert!(!tr.spent);
+        assert!(!budget_forces(tr.spent, false, 4, 100, false));
+    }
+
+    #[test]
+    fn exhaustion_skips_the_force() {
+        // the forced close does not fit under max_tokens
+        assert!(!budget_forces(true, false, 100, 100, false));
+        assert!(!budget_forces(true, false, 101, 100, false));
+    }
+
+    #[test]
+    fn a_stopped_sink_or_cancelled_job_never_forces() {
+        assert!(!budget_forces(true, true, 8, 100, false));
+        assert!(!budget_forces(true, false, 8, 100, true));
+    }
+
+    #[test]
+    fn the_cut_keeps_the_think_block_then_the_close() {
+        // a spent round overshoots the budget: the generation cuts to think.len() and the forced
+        // close joins it (budget::run's shape)
+        let mut generated = vec![1, 2, 3, 4, 5, 6];
+        cut_to_think(&mut generated, &[1, 2, 3, 4], &[10, 11, 12]);
+        assert_eq!(generated, vec![1, 2, 3, 4, 10, 11, 12]);
+    }
+}
