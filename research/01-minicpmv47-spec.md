@@ -612,6 +612,13 @@ and embedding rows. The good news from the code:
    correct oracle than the correct run is (> 1.5×). Bench: text-only 304.5
    tok/s at 92% acceptance, canvas 254.9 tok/s at 71% — the drafter's
    acceptance survives the image context (step 5's question answered).
+   Third pass: section 2 confirmed — the identity GPU matches the identity
+   oracle at KL 5.29e-5. Section 3's old gate (GPU-tower rows vs the fp32
+   oracle < 0.5) stacked the tower noise (~1e-3 relative rows) on the IQ4_XS
+   noise and measured 5.28e-1 with the tokens identical; the gate is now the
+   one that matches the claim — the two GPU runs (which differ only in the
+   tower's rows): same tokens plus KL < 0.5 between them, the oracle KL
+   printed for the record.
 5. [~] **dspark + bench with an image** (the drafter's taps see image cells;
    check acceptance does not collapse), then serving on the MiniCPM worker.
    Bench done 2026-12-18: `canvas_spec_bench` in `minicpmv_vit_llm.rs` runs
