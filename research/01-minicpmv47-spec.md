@@ -542,10 +542,25 @@ and embedding rows. The good news from the code:
 
 **Steps:**
 
-1. [ ] **M-RoPE positions in `MiniCpmDecoder`**: a position table like
+1. [x] **M-RoPE positions in `MiniCpmDecoder`**: a position table like
    `decode/vision.rs` (`[cell][3]` u32, 16 B/cell) the attention rope reads;
    text-only decode fills `[p; 3]` and must stay **bit-identical** to today
    (gate: existing `minicpm.rs`/`minicpm_dspark.rs` logits unchanged).
+   Done 2026-12-18, no kernel change needed — `attn_prep` already carries the
+   `MROPE` specialization (constant id 2, `rope_table3`) that the qwen4 path
+   built for TODO V6. `MiniCpmDecoder` now allocates a host-visible
+   `mpos` buffer (`ctx × 16 B`, `(t, y, x, –)` per cell), records `attn_prep`
+   as `[KVQ8=0, HOT=0, MROPE=1]`, and passes its address in both `PrepArgs`
+   sites (plain step and verify window). New `set_positions(cell0, pos, next)`
+   mirrors `decode::Decoder::set_positions` (no block-alignment requirement —
+   no indexer); the tail always refills as text at `next`. Bit-identity of the
+   text path: the table starts as `(cell, cell, cell)`, and `rope_table3` with
+   t = y = x is the same arithmetic as `rope_table` — same inputs, same
+   operations, bit for bit. Gate on the card: `minicpm`, `minicpm_dspark`,
+   `minicpm_spec`, `minicpm_bench` unchanged outputs. The drafter (`dspark_prep`,
+   `rope256`) stays scalar-position: its MROPE sections in the GGUF are
+   degenerate `[128,0,0,0]` (temporal only), and the verifier bounds
+   correctness — image contexts may cost it acceptance, which step 5 measures.
 2. [ ] **Row injection**: a prompt step that takes an embedding row for the
    cell (canvas chunks and any precomputed rows), via the existing `STEP_EMB`
    path; `MiniCpmSpec` grows `prompt_cells(rows, pos3, …)` beside

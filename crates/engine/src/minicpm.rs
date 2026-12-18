@@ -17,6 +17,12 @@
 //!   256 chunks × 64 = 16,384 (TODO M4: hierarchical merge beyond that).
 //! - The token embedding (IQ4_XS, 2048 × 248,144) is dequantized on the host into the step buffer —
 //!   one row per token, no dedicated kernel.
+//!
+//! M-RoPE (phase 6): `attn_prep` runs in its `MROPE` specialization and reads the (t, y, x) position of
+//! every cell from a host-visible table (`MiniCpmDecoder::set_positions`), the same contract as the
+//! qwen4exp path's vision decoder (`decode::vision`). Text-only sequences keep a table of
+//! `(cell, cell, cell)` — `rope_table3` with t = y = x is bit for bit the text `rope_table`, so the
+//! text path is unchanged.
 
 use crate::attn::{CombineArgs, PrepArgs, SparseArgs};
 use crate::gdn::{ConvArgs, ConvWinArgs, DeltaArgs, DeltaWinArgs, GdnKernels, GdnScratch, GdnState, GdnStore, NormArgs};
@@ -255,6 +261,10 @@ pub struct MiniCpmDecoder<'g, 'm> {
     // buffers
     arena: gpu::Arena,
     step: Buffer,
+    /// M-RoPE positions, u32 [cell][4] = (t, y, x, –), host-visible (TODO V6 contract, as in the
+    /// qwen4exp decoder's `mpos`); `attn_prep` in its `MROPE` form reads it. Text sequences keep
+    /// `(cell, cell, cell)` — bit for bit the text rope.
+    mpos: Buffer,
     states: u64,
     kv: u64,
     gdn_s: GdnScratch,
@@ -489,6 +499,19 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         let step = gpu.buffer(Heap::Bar, STEP_BYTES)?;
         let rope_scale = (rope_base as f64).powf(-2.0 / 64.0) as f32;
 
+        // M-RoPE table (phase 6): one (t, y, x, –) per cell, host-visible. Text identity first — the
+        // MROPE specialization of `attn_prep` reads it for every sequence, image cells overwrite their
+        // rows through `set_positions` before they are decoded.
+        let mut mpos = gpu.buffer(Heap::Bar, ctx as u64 * 16)?;
+        {
+            // SAFETY: the buffer is freshly allocated and nothing runs yet
+            for (cell, w) in unsafe { mpos.bytes_mut() }.chunks_exact_mut(16).enumerate() {
+                for a in 0..4 {
+                    w[4 * a..4 * a + 4].copy_from_slice(&(cell as u32).to_le_bytes());
+                }
+            }
+        }
+
         let d = MiniCpmDecoder {
             gpu,
             model,
@@ -497,7 +520,8 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             gdn: GdnKernels::new(gpu)?,
             moe: MoeKernels::new(gpu)?,
             sampler: Sampler::new(gpu)?,
-            prep: gpu.kernel("attn_prep", kernels::ATTN_PREP, 32, &[0])?,
+            // KVQ8 = 0, HOT = 0, MROPE = 1: the position of a cell comes from the `mpos` table
+            prep: gpu.kernel("attn_prep", kernels::ATTN_PREP, 32, &[0, 0, 1])?,
             dense: gpu.kernel("attn_sparse_dense", kernels::ATTN_SPARSE, 32, &[0, 0, 0, 0, 1])?,
             combine: gpu.kernel("attn_combine", kernels::ATTN_COMBINE, 32, &[])?,
             rms: gpu.kernel("rms", kernels::RMS, 32, &[])?,
@@ -513,6 +537,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             timed,
             arena,
             step,
+            mpos,
             states,
             kv,
             gdn_s,
@@ -581,6 +606,33 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
     /// The recorded command buffer (for re-use across steps).
     pub fn cmd(&self) -> Option<&Commands<'g>> {
         self.cmd.as_ref()
+    }
+
+    /// Sets the M-RoPE positions of the cells from `cell0` on: `pos` for the first `pos.len()` of
+    /// them, and every later cell as text continuing at position `next`. Call it before those cells
+    /// are decoded (an image's cells carry (t, y, x), text keeps (p, p, p) — which the table already
+    /// holds). Cells before `cell0` keep what they had. Mirrors the qwen4exp decoder's
+    /// [`crate::decode::Decoder::set_positions`]; no block-alignment requirement here (no indexer).
+    pub fn set_positions(&mut self, cell0: u32, pos: &[[u32; 3]], next: u32) {
+        let ctx = self.ctx;
+        let end = cell0 + pos.len() as u32;
+        assert!(end <= ctx && next <= end, "positions beyond the context");
+        // SAFETY: the GPU is idle between the decoder's calls
+        let b = unsafe { self.mpos.bytes_mut() };
+        let mut put = |cell: u32, p: [u32; 3]| {
+            for (a, v) in p.iter().enumerate() {
+                b[cell as usize * 16 + 4 * a..][..4].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        for (i, &p) in pos.iter().enumerate() {
+            put(cell0 + i as u32, p);
+        }
+        // the tail continues as text at `next`; refilled unconditionally (≤ ctx cells, once per
+        // call) so an earlier call's delta can never linger
+        let delta = end - next;
+        for cell in end..ctx {
+            put(cell, [cell - delta; 3]);
+        }
     }
 
     fn record_into(&self, r: &mut Recorder<'g>) -> Result<()> {
@@ -772,7 +824,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
                 pooled: 0,
                 eps: self.eps,
                 rope_scale: self.rope_scale,
-                mpos: 0,
+                mpos: self.mpos.addr,
             },
         );
         r.barrier();
@@ -1081,7 +1133,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
                 pooled: 0,
                 eps: self.eps,
                 rope_scale: self.rope_scale,
-                mpos: 0,
+                mpos: self.mpos.addr,
             },
         );
         r.barrier();
@@ -1326,6 +1378,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         self.moe.destroy(self.gpu);
         self.sampler.destroy(self.gpu);
         self.gpu.free(self.step);
+        self.gpu.free(self.mpos);
         self.gpu.free(self.arena.buffer);
     }
 }
