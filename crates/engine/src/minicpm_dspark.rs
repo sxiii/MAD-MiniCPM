@@ -905,10 +905,9 @@ impl<'g> DsparkDrafter<'g> {
         Ok(())
     }
 
-    /// One draft round from the host: dequantises the anchor's and the mask's embedding rows into
-    /// the emb buffer, records and runs the round, downloads the proposals and confidences.
-    pub fn draft_run(&mut self, anchor: u32, pos0: u32, nctx: u32) -> Result<DsparkOut> {
-        assert!(nctx + BLOCK as u32 <= self.ctx, "context overflow");
+    /// Dequantises the anchor's and the mask's embedding rows into the emb buffer (the host side
+    /// of a draft round: column 0 = anchor, 1..14 = mask).
+    fn seed_emb(&mut self, anchor: u32) {
         let rows = quant::dequantize_rows(self.model, &self.embd, anchor as u64, 1);
         let mrow = quant::dequantize_rows(self.model, &self.embd, self.mask as u64, 1);
         // SAFETY: the GPU is idle between runs.
@@ -920,6 +919,56 @@ impl<'g> DsparkDrafter<'g> {
             let o = c * 2048 * 4;
             b[o..o + mrow.len() * 4].copy_from_slice(bytemap(&mrow));
         }
+    }
+
+    /// A fast draft round producing only the first `n` proposals: the same 15-column block forward
+    /// and head, but the Markov chain walks `n` steps instead of 15 — the verify window consumes
+    /// `WIN_COLS - 1 = 3` proposals, and every further slot is a full-vocab 272 B-row mat-vec
+    /// nobody reads. The conf head is skipped unless `n == BLOCK`. The tail of
+    /// [`DsparkOut::proposals`] and all of [`DsparkOut::conf`] are then zero (not valid).
+    pub fn draft_run_n(&mut self, anchor: u32, pos0: u32, nctx: u32, n: u32) -> Result<DsparkOut> {
+        assert!((1..=BLOCK).contains(&n), "draft_run_n({n})");
+        assert!(nctx + BLOCK as u32 <= self.ctx, "context overflow");
+        self.seed_emb(anchor);
+        let mut r = self.gpu.record(self.timed)?;
+        self.draft_seed_into(&mut r);
+        for il in 0..NL as usize {
+            self.draft_layer_into(&mut r, il, pos0, nctx);
+        }
+        self.draft_head_into(&mut r);
+        self.draft_markov_init_into(&mut r, anchor);
+        for i in 0..n {
+            self.draft_markov_slot_into(&mut r, i);
+        }
+        if n == BLOCK {
+            self.draft_conf_into(&mut r);
+        }
+        self.gpu.run(&r.finish()?)?;
+        let mut pb = vec![0u8; n as usize * 4];
+        self.gpu
+            .download(&self.arena.buffer, self.prop - self.base(), &mut pb)?;
+        let mut proposals = vec![0u32; BLOCK as usize];
+        for (o, c) in pb.chunks_exact(4).enumerate() {
+            proposals[o] = u32::from_le_bytes(c.try_into().unwrap());
+        }
+        let conf = if n == BLOCK {
+            let mut cb = vec![0u8; BLOCK as usize * 4];
+            self.gpu
+                .download(&self.arena.buffer, self.conf - self.base(), &mut cb)?;
+            cb.chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        } else {
+            vec![0f32; BLOCK as usize]
+        };
+        Ok(DsparkOut { proposals, conf })
+    }
+
+    /// One draft round from the host: dequantises the anchor's and the mask's embedding rows into
+    /// the emb buffer, records and runs the round, downloads the proposals and confidences.
+    pub fn draft_run(&mut self, anchor: u32, pos0: u32, nctx: u32) -> Result<DsparkOut> {
+        assert!(nctx + BLOCK as u32 <= self.ctx, "context overflow");
+        self.seed_emb(anchor);
         // DSPARK_BISECT=1: one command buffer per stage, =2: one per layer / Markov slot — the
         // last "bisect:" line before a page fault names the faulting stage. The per-stage runs
         // see the same buffers (res re-seeded from emb), so only the fault localisation matters.

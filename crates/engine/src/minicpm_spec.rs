@@ -33,7 +33,8 @@ pub struct RoundOut {
     pub taken: Vec<u32>,
     /// Drafts the trunk confirmed (sample equal to the draft).
     pub confirmed: usize,
-    /// The drafter's output (proposals and confidences).
+    /// The drafter's output. The fast path only fills the first `WIN_COLS - 1` proposals — the
+    /// tail and all confidences are zero (a full chain is [`DsparkDrafter::draft_run`]).
     pub draft: DsparkOut,
     /// Wall seconds of the draft, the window and the whole round.
     pub draft_s: f64,
@@ -110,9 +111,12 @@ impl<'g, 'm> MiniCpmSpec<'g, 'm> {
         nctx: u32,
     ) -> Result<RoundOut> {
         let t_round = Instant::now();
-        // draft: 15 proposals for the positions after the anchor
+        // draft: only the proposals the window verifies (WIN_COLS-1 = 3); the remaining Markov
+        // slots and the conf head would be full-vocab mat-vecs nothing consumes (~4 ms a round)
         let t = Instant::now();
-        let draft = self.drafter.draft_run(anchor, pos0, nctx)?;
+        let draft = self
+            .drafter
+            .draft_run_n(anchor, pos0, nctx, (WIN_COLS - 1) as u32)?;
         let draft_s = t.elapsed().as_secs_f64();
         // window [anchor, p1, p2, p3]
         let toks = [anchor, draft.proposals[0], draft.proposals[1], draft.proposals[2]];
