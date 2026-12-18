@@ -451,7 +451,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
                 + 5 * 2048 * 4 // wtaps
                 + N_VOCAB as u64 * 4 // wlogits
                 + cand_bytes(N_VOCAB)) // wcand
-            + (n_gdn * GdnStore::BYTES.iter().sum::<u64>()); // commit stores
+            + (cap * n_gdn * GdnStore::BYTES.iter().sum::<u64>()); // commit stores, one slot set per sequence
         // slack for the arena's 256-byte alignment padding of the ~35 small allocations
         const SLACK: u64 = 8 << 20;
         gpu.check_budget(Heap::Device, states_b + kv_b + scratch_b + snap_b + feat_b + win_b + wsnap_b + SLACK, 1 << 30)?;
