@@ -934,11 +934,14 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
     ) -> Result<()> {
         assert_eq!(state % 16, 0);
         let mv = &self.mv;
-        let bt = |rows: u32| Batch::cols(cols, 2048, rows);
-        mv.record_batch(r, w.qkv_ty, w.qkv, 2048, 8192, x, s.qkvz, &bt(8192));
-        mv.record_batch(r, w.z_ty, w.z, 2048, 4096, x, s.qkvz + 8192 * 4, &bt(4096));
-        mv.record_batch(r, w.beta_ty, w.beta, 2048, 32, x, s.ba, &bt(32));
-        mv.record_batch(r, w.alpha_ty, w.alpha, 2048, 32, x, s.ba + 32 * 4, &bt(32));
+        // the fused layouts the window kernels read: qkvz [cols][12288] = q|k|v|z, ba [cols][64] =
+        // beta|alpha — the column stride is the fused width, not each projection's own (qwen4exp's
+        // GdnKernels::record_window_seqs does the same with one fused matvec per group).
+        let bt = |y_col: u32| Batch::cols(cols, 2048, y_col);
+        mv.record_batch(r, w.qkv_ty, w.qkv, 2048, 8192, x, s.qkvz, &bt(12288));
+        mv.record_batch(r, w.z_ty, w.z, 2048, 4096, x, s.qkvz + 8192 * 4, &bt(12288));
+        mv.record_batch(r, w.beta_ty, w.beta, 2048, 32, x, s.ba, &bt(64));
+        mv.record_batch(r, w.alpha_ty, w.alpha, 2048, 32, x, s.ba + 32 * 4, &bt(64));
         r.barrier();
         r.dispatch(
             &self.gdn.conv_win,
