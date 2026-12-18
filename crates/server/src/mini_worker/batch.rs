@@ -42,6 +42,17 @@ struct BatchJob {
     round_ms: Vec<f32>,
 }
 
+/// The slot a batch job decodes on: jobs `0..k` take slots `1..k`, and the LAST job keeps slot 0
+/// — the prompt scratch becomes its home, because its prompt was the last to run there and needs
+/// no migration. That is how a batch fills all `seq_cap` slots without one more (§19 follow-up).
+fn slot_of(j: usize, k: usize) -> usize {
+    if j + 1 == k {
+        0
+    } else {
+        j + 1
+    }
+}
+
 /// The per-round sampler refresh: one uniform draw, the penalty history in.
 fn fresh_batch(b: &mut BatchJob) {
     b.params.rnd = b.rng.uniform();
@@ -53,8 +64,9 @@ fn fresh_batch(b: &mut BatchJob) {
 /// (the GDN states and the KV cells, one recorded pass); the decode rounds then interleave the
 /// active sequences in ONE forward — the dense projections, the MoE and the head read the weights
 /// once for the whole batch, which is the point (research/01 §14: the serialized aggregate was
-/// below the single-stream median; §18). A job takes slot `j + 1` so slot 0 stays free for the
-/// next prompt: at most `seq_cap - 1` sequences per batch. Text-only, no speculation, no prefix
+/// below the single-stream median; §18). Jobs take slots `1..k` and the last one keeps slot 0 —
+/// the prompt scratch becomes its home ([`slot_of`]) — so a batch fills all `seq_cap` slots.
+/// Text-only, no speculation, no prefix
 /// cache — [`gen_one`] keeps all three for the single-request path. `Err` = the engine cannot go
 /// on; every unfinished job is answered here either way.
 pub(super) fn gen_batch(shop: &mut Shop<'_, '_>, jobs: Vec<Job>) -> Result<(), Failure> {
@@ -137,10 +149,11 @@ pub(super) fn gen_batch(shop: &mut Shop<'_, '_>, jobs: Vec<Job>) -> Result<(), F
     }
     // the prompt phase: one sequence at a time on slot 0, each migrated to its slot. Job 0 keeps
     // slot 0 (the batch's slot order is its arrival order).
-    for j in 0..bs.len() {
+    let k = bs.len();
+    for j in 0..k {
         if j > 0 {
             // slot 0 is the prompt scratch: clear it for the next prompt (the migration above
-            // already saved this job's state to its slot)
+            // already saved this job's state to its slot). The last job keeps slot 0 as its home
             if let Err(e) = shop.driver.zero_slot(0) {
                 let f = stop_gpu(e);
                 fail_all(&mut bs, f.clone());
@@ -197,7 +210,7 @@ pub(super) fn gen_batch(shop: &mut Shop<'_, '_>, jobs: Vec<Job>) -> Result<(), F
                 }
             }
         }
-        {
+        if j + 1 < k {
             if let Err(e) = shop.driver.copy_slot(0, (j + 1) as u32, b.cell) {
                 let f = stop_gpu(e);
                 fail_all(&mut bs, f.clone());
@@ -223,7 +236,7 @@ pub(super) fn gen_batch(shop: &mut Shop<'_, '_>, jobs: Vec<Job>) -> Result<(), F
             break;
         }
         let t_round = Instant::now();
-        let slots: Vec<usize> = active.iter().map(|&i| i + 1).collect();
+        let slots: Vec<usize> = active.iter().map(|&i| slot_of(i, k)).collect();
         let steps: Vec<WBatchStep> = active
             .iter()
             .map(|&i| {
@@ -312,4 +325,22 @@ pub(super) fn gen_batch(shop: &mut Shop<'_, '_>, jobs: Vec<Job>) -> Result<(), F
     }
     shop.load_s = 0.0;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slot_of;
+
+    #[test]
+    fn the_last_job_keeps_slot_zero() {
+        // jobs 0..k take slots 1..k and the last one slot 0: a k-job batch fills exactly the
+        // slots 0..k, distinct and within seq_cap = k (research §19 follow-up)
+        for k in 1..=4 {
+            let mut slots: Vec<usize> = (0..k).map(|j| slot_of(j, k)).collect();
+            slots.sort_unstable();
+            assert_eq!(slots, (0..k).collect::<Vec<_>>());
+        }
+        // the single-job batch decodes on slot 0
+        assert_eq!(slot_of(0, 1), 0);
+    }
 }

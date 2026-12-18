@@ -39,8 +39,8 @@ pub struct MiniOptions {
     pub drafter: Option<PathBuf>,
     /// Sequence slots of a batched generation (item 9): requests that arrive together decode in
     /// one interleaved forward per round. 1 = the serialized single-request worker; at most
-    /// [`engine::minicpm::WIN_COLS`]. Slot 0 is the prompt scratch, so a cap of N batches at
-    /// most N - 1 sequences at once.
+    /// [`engine::minicpm::WIN_COLS`], and a batch of N fills all N slots (the prompt scratch is
+    /// slot 0 until the last job moves into it).
     pub batch: u32,
     /// The control center's shared state; `None` = no HUD.
     pub hud: Option<Arc<std::sync::Mutex<crate::hud::HudState>>>,
@@ -208,10 +208,10 @@ fn serve_jobs(
     rx: &Receiver<Command>,
     next: &mut Option<Command>,
 ) -> Result<(), Failure> {
-    // the batch drain: what is already in the queue joins this round's generation. The cap is
-    // one slot under the decoder's: slot 0 is the prompt scratch, so at most seq_cap - 1
-    // sequences decode together (at cap 1 nothing drains — the serialized worker).
-    let cap = (shop.driver.seq_cap() as usize).saturating_sub(1);
+    // the batch drain: what is already in the queue joins this round's generation. A batch fills
+    // all the decoder's slots (the last job keeps slot 0 as its home — batch.rs's slot_of), so
+    // the drain goes to seq_cap; at cap 1 nothing drains — the serialized worker.
+    let cap = shop.driver.seq_cap() as usize;
     loop {
         if next.is_none() {
             *next = match shop.idle {

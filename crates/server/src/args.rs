@@ -50,8 +50,8 @@ Model and endpoint
   --mmproj FILE        vision projector: accept images in requests
   --drafter FILE       DSpark drafter GGUF: speculation on the MiniCPM engine (qwen35moe model)
   --batch N            MiniCPM engine: sequence slots of one interleaved forward — requests that
-                       arrive together decode in one batch (1 to 4, default 1 = serialized). At
-                       most N - 1 sequences at once; text-only, no speculation in the batch
+                       arrive together decode in one batch (1 to 4, default 1 = serialized);
+                       text-only, no speculation in the batch
   --image-min-tokens N, --image-max-tokens N
                        resize targets, 8 to 4096 (1024 both). Grid rounding can exceed the target.
   --image-strict-max   fit oversized grids within --image-max-tokens, even below the minimum target
