@@ -134,9 +134,10 @@ sync
 # skip entirely with SKIP_DSPARK=1 until the OOB read is fixed.
 if [ "${SKIP_DSPARK:-0}" != 1 ]; then
     step "GPU: DSpark drafter parity (KNOWN to fault — runs last for a reason)"
-    # AMD_ENGINE_TRACE=1 logs every dispatch/copy/buffer with its address: the last lines
-    # before the DeviceLost name the kernel that addressed the bad memory.
-    AMD_ENGINE_TRACE=1 cargo test -p engine --release --test minicpm_dspark -- --ignored --nocapture --test-threads=1 \
+    # DSPARK_BISECT=1 runs the draft as four separate command buffers (layers / head / markov /
+    # conf) — identical results, but the last "bisect:" line before the fault names the stage.
+    # AMD_ENGINE_TRACE=1 additionally logs every dispatch and buffer VA to the same log.
+    AMD_ENGINE_TRACE=1 DSPARK_BISECT=1 cargo test -p engine --release --test minicpm_dspark -- --ignored --nocapture --test-threads=1 \
         2>&1 | tee "$DUMPS/logs/dspark-trace.log" | tail -25
     sync
 fi
