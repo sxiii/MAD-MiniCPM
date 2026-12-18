@@ -259,3 +259,126 @@ fn canvas_prompt() {
         "speculation changed the tokens"
     );
 }
+
+/// Phase 6 step 5: the speculation driver over a canvas prompt — the drafter's taps see the image
+/// cells, and the question is whether its acceptance survives the image context. Runs the same
+/// rounds after a text-only prompt (the baseline) and after the canvas prompt, and reports both.
+/// `cargo test -p engine --release --test minicpmv_vit_llm canvas_spec_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "needs the GPU"]
+fn canvas_spec_bench() {
+    let (Some(mpath), Some(mppath), Some(dpath)) = (model_path(), mmp_path(), drafter_path()) else {
+        eprintln!(
+            "skip: model {:?}, mmproj {:?} or DSpark {:?} not found",
+            model_path(),
+            mmp_path(),
+            drafter_path()
+        );
+        return;
+    };
+    let model = gguf::Model::open(&mpath).unwrap();
+    let cfg = model::Config::from_gguf(&model).unwrap();
+    assert!(cfg.minicpm, "not a qwen35moe model");
+    let tok = tokenizer::Tokenizer::from_gguf(&model).unwrap();
+    let ids = tok.encode("The capital of France is", false);
+    let mm = gguf::Model::open(&mppath).unwrap();
+    let cfg47 = Config47::from_gguf(&mm).unwrap();
+    let dmodel = gguf::Model::open(&dpath).unwrap();
+
+    // the canvas rows: the GPU tower on a 224² synthetic tile (one tile, no slices)
+    let (w_px, h_px) = (224usize, 224usize);
+    let rgb = synthetic(w_px, h_px);
+    let plan = slice_plan(&cfg47, Size { w: w_px, h: h_px });
+    let sep = Sep::load(&mm, cfg47.proj);
+    let at = ids.len() + 1;
+    let mut data = vec![0f32; w_px * h_px * 3];
+    for (o, v) in data.iter_mut().enumerate() {
+        let px = rgb[o] as f32;
+        *v = (px / 255.0 - cfg47.mean[o % 3]) / cfg47.std[o % 3];
+    }
+    let px = Pixels {
+        grid: Grid {
+            nx: (w_px / cfg47.align()) as u32,
+            ny: (h_px / cfg47.align()) as u32,
+        },
+        w: w_px,
+        h: h_px,
+        data,
+    };
+
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &model, 1 << 30).unwrap();
+    let (dft, _) = load(&g, &dmodel, 1 << 28).unwrap();
+    let mut vt = engine::vit47::Vit47::new(&g, &mm, 1024).unwrap();
+    let gpu_rows = vt.encode(&g, &px).unwrap();
+    vt.destroy(&g);
+    let cv = assemble(
+        &cfg47,
+        &plan,
+        std::slice::from_ref(&gpu_rows),
+        &sep,
+        at as u32,
+        content_id(w_px, h_px, &rgb),
+    );
+    assert_eq!(cv.n_tokens, 4 * 4 + 1);
+
+    let prm = SampleParams::greedy();
+    const N: u32 = 64;
+
+    // one spec run: prompt (with or without the canvas) + rounds until N tokens; reports
+    // (tok/s over the rounds, acceptance %, rounds, final ctx)
+    let bench = |with_image: bool| -> (f64, f64, u64, u32) {
+        let dec = MiniCpmDecoder::new(
+            &g, &dw, &model, CTX, cfg.rms_eps, cfg.rope_freq_base as f32, false,
+        )
+        .unwrap();
+        let drafter = DsparkDrafter::new(&g, &model, &dw, &dmodel, &dft, CTX, false).unwrap();
+        let mut spec = MiniCpmSpec::new(dec, drafter, vec![cfg.eos, cfg.pad]);
+        let mut out = spec.prompt_step(ids[0], 0, &prm).unwrap();
+        for (i, &id) in ids.iter().enumerate().skip(1) {
+            out = spec.prompt_step(id, i as u32, &prm).unwrap();
+        }
+        let mut cell = ids.len() as u32;
+        let first;
+        if with_image {
+            spec.prompt_step(VISION_START, ids.len() as u32, &prm).unwrap();
+            spec.prompt_cells(at as u32, &cv.rows, &cv.pos, at as u32 + cv.n_pos, &prm).unwrap();
+            cell = (at + cv.n_tokens) as u32;
+            first = spec.prompt_step(VISION_END, cell, &prm).unwrap().token;
+            cell += 1;
+        } else {
+            first = out.token;
+        }
+        let mut generated = vec![first];
+        let t0 = std::time::Instant::now();
+        let mut pos = cell;
+        while (generated.len() as u32) < N {
+            let anchor = *generated.last().unwrap();
+            let round = spec.round(anchor, pos, &prm, pos).unwrap();
+            pos += round.taken.len() as u32;
+            generated.extend_from_slice(&round.taken);
+            if round.taken.iter().any(|&t| t == cfg.eos || t == cfg.pad) {
+                break;
+            }
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let produced = generated.len() as u32;
+        let st = &spec.stats;
+        (
+            produced as f64 / dt,
+            100.0 * st.accepted as f64 / st.drafted.max(1) as f64,
+            st.rounds,
+            pos,
+        )
+    };
+
+    let (tps_txt, acc_txt, rounds_txt, ctx_txt) = bench(false);
+    let (tps_img, acc_img, rounds_img, ctx_img) = bench(true);
+    println!(
+        "text-only: {tps_txt:.1} tok/s, acceptance {acc_txt:.0}% over {rounds_txt} rounds (ctx {ctx_txt})"
+    );
+    println!(
+        "canvas:    {tps_img:.1} tok/s, acceptance {acc_img:.0}% over {rounds_img} rounds (ctx {ctx_img})"
+    );
+    assert!(rounds_img > 0, "no rounds ran");
+}

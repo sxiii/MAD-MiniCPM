@@ -595,8 +595,14 @@ and embedding rows. The good news from the code:
    speculation driver (skipped without the DSpark GGUF), printing acceptance.
    `MiniCpmDecoder::reset()` now also restores the M-RoPE table to the text
    identity, so a fresh sequence never inherits a previous canvas's rows.
-5. [ ] **dspark + bench with an image** (the drafter's taps see image cells;
+5. [~] **dspark + bench with an image** (the drafter's taps see image cells;
    check acceptance does not collapse), then serving on the MiniCPM worker.
+   Bench done 2026-12-18: `canvas_spec_bench` in `minicpmv_vit_llm.rs` runs
+   the same 64-token speculation run after a text-only prompt (baseline) and
+   after the canvas prompt (GPU tower rows) and reports tok/s + acceptance
+   for both — correctness itself is bounded by the window verify, so the test
+   only requires the rounds to run; the acceptance numbers are for eyeballing.
+   Serving on a MiniCPM worker remains.
 
 Steps 3–5 of §11 stay as they are: when a MiniCPM server worker appears, the
 canvas API path is already wired; until then they are dormant, not wrong.
