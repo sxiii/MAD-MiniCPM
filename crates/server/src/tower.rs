@@ -45,7 +45,9 @@ enum TowerKind {
 
 impl Tower {
     /// Loads the tower; the decoder's prefill scratch must be allocated and large enough for an image.
-    pub fn load(g: &Gpu, dec: &Decoder, opt: &VisionOptions) -> Result<Tower, Failure> {
+    /// `dec` is `None` for the MiniCPM engine (its canvas tower keeps its own buffers and never
+    /// touches the Qwen4 decoder); the grid kind refuses `None`.
+    pub fn load(g: &Gpu, dec: Option<&Decoder>, opt: &VisionOptions) -> Result<Tower, Failure> {
         let t = Instant::now();
         let m = model::gguf::Model::open(&opt.mmproj).map_err(|e| {
             Failure::Unavailable(format!("cannot open {}: {e}", opt.mmproj.display()))
@@ -68,6 +70,12 @@ impl Tower {
         }
         let mut vit = Vit::with_scratch(g, &m, opt.max_tokens, Home::Stream, false)
             .map_err(|e| Failure::Unavailable(format!("cannot load the vision tower: {e}")))?;
+        let Some(dec) = dec else {
+            vit.destroy(g);
+            return Err(Failure::Unavailable(
+                "the qwen3vl grid tower needs the Qwen4 engine's decoder".into(),
+            ));
+        };
         let have = dec.prefill_scratch().map_or(0, |b| b.size);
         if have < vit.scratch_bytes() {
             let need = vit.scratch_bytes();
@@ -107,12 +115,12 @@ impl Tower {
     /// how many were encoded and the seconds that took. Encoding overwrites the prefill scratch: a
     /// sequence that still has state there (a prompt cancelled between two chunks: the hidden row
     /// its next chunk starts from) gets that state moved out first and goes on as before.
+    /// `dec` is `None` for the MiniCPM engine (the canvas kind never needs it).
     pub fn rows(
         &mut self,
         g: &Gpu,
-        dec: &mut Decoder,
+        mut dec: Option<&mut Decoder>,
         images: &[ImageInput],
-
         cache_prompt: bool,
     ) -> Result<(Vec<Rows>, usize, f64), Failure> {
         let t = Instant::now();
@@ -133,6 +141,12 @@ impl Tower {
                     Ok(vision::minicpmv::canvas_rows(cfg, &rows, &plan.suffixes(), sep))
                 }
                 TowerKind::Grid(vit) => {
+                    // `dec` is captured by the closure; reborrow it instead of moving it out
+                    let Some(dec) = dec.as_mut() else {
+                        return Err(Failure::Internal(
+                            "the qwen3vl grid tower needs the Qwen4 engine's decoder".into(),
+                        ));
+                    };
                     let px = im.px.get().map_err(Failure::Unavailable)?;
                     dec.chunk_row_keep().map_err(fatal)?;
                     let work = dec.prefill_scratch().expect("prefill scratch");

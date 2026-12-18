@@ -24,7 +24,7 @@ mod jobs;
 mod request;
 mod run;
 
-fn failure(e: gpu::Error) -> Failure {
+pub(crate) fn failure(e: gpu::Error) -> Failure {
     match e {
         gpu::Error::OutOfBudget { .. } => Failure::Unavailable(format!("cannot load: {e}")),
         e => Failure::Internal(e.to_string()),
@@ -32,7 +32,7 @@ fn failure(e: gpu::Error) -> Failure {
 }
 
 /// Also clear the health flag if the worker unwinds during generation.
-struct Unload<'a>(&'a AtomicBool);
+pub(crate) struct Unload<'a>(pub &'a AtomicBool);
 
 impl Drop for Unload<'_> {
     fn drop(&mut self) {
@@ -66,7 +66,7 @@ pub fn run(
     });
 }
 
-fn run_loop(
+pub(crate) fn run_loop(
     rx: &Receiver<Command>,
     preload: bool,
     stopped: Arc<AtomicBool>,
@@ -214,7 +214,7 @@ fn serve(
     // the tower's scratch is the prefill scratch: after it exists
     let mut tower: Option<Tower> = None;
     if let (Ok(()), Some(v)) = (&result, &opt.vision) {
-        match Tower::load(&g, &dec, v) {
+        match Tower::load(&g, Some(&dec), v) {
             Ok(t) => tower = Some(t),
             Err(e) => result = Err(e),
         }

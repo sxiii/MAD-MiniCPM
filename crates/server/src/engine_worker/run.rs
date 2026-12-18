@@ -144,7 +144,7 @@ impl<'w> Run<'w> {
         // images: embeddings from the tower (or its cache) before the prompt is fed
         let (rows, encoded, image_s) = match (shop.tower.as_mut(), req.images.is_empty()) {
             (_, true) => (Vec::new(), 0, 0.0),
-            (Some(t), false) => match t.rows(shop.g, shop.dec, &req.images, req.cache_prompt) {
+            (Some(t), false) => match t.rows(shop.g, Some(shop.dec), &req.images, req.cache_prompt) {
                 Ok(r) => r,
                 Err(Failure::Unavailable(reason)) => return Start::refused(sink, reason),
                 Err(e) => return Start::fatal(sink, e),
