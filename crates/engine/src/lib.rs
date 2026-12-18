@@ -15,6 +15,7 @@ pub mod hc;
 pub mod lora;
 pub mod minicpm;
 pub mod minicpm_dspark;
+pub mod minicpm_spec;
 pub mod matvec;
 pub mod moe;
 pub mod ple;

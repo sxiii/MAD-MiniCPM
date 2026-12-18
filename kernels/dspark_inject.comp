@@ -1,30 +1,37 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// DSpark inject (phase 4), one committed token: per (drafter layer, kv head) the injected K/V row.
+// DSpark inject (phase 4), `cols` committed tokens at once: per (drafter layer, kv head, column) the
+// injected K/V row.
 //   K[cell] = f16(rope256(rms_norm(kf) · kn)),  V[cell] = f16(vf)
-// written to the drafter's ctx cache at `pos` (llama.cpp stores the injected K/V in its fp16 cache,
-// so the rounding is part of the parity). Grid [5, 2], 256 threads.
+// written to the drafter's ctx cache at `pos + col` (llama.cpp stores the injected K/V in its fp16
+// cache, so the rounding is part of the parity). Grid [5, 2, cols], 256 threads.
+// `kf` / `vf` are [5][cols][512] (the batched projections write column c at +c·512).
 #include "common.glsl"
 #include "rope256.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
-    F32Buf kf;   // f32[5 * 512] raw K projections of all layers (wk · g)
-    F32Buf vf;   // f32[5 * 512] raw V projections (wv · g)
+    F32Buf kf;   // f32[5][cols][512] raw K projections of all layers (wk · g)
+    F32Buf vf;   // f32[5][cols][512] raw V projections (wv · g)
     F32Buf kn;   // f32[5 * 256] the five k-norms, packed contiguously at init
     F16Buf kc;   // f16 [5][ctx][2][256]
     F16Buf vc;   // f16 [5][ctx][2][256]
-    uint ctx;    // cells per layer
-    uint pos;    // cache cell of this token
+    uint ctx;     // cells per layer
+    uint pos;     // cache cell of column 0
+    uint cols;    // columns (1 = a single token, as before)
+    uint kstride; // floats between layers of kf / vf (cols · 512, or the allocation's per-layer size)
     float eps;
     float rope_scale;
 } p;
 void main() {
-    uint il = gl_WorkGroupID.x, hk = gl_WorkGroupID.y, i = gl_LocalInvocationIndex;
-    rope256_table(p.pos, p.rope_scale);
-    float k = p.kf.v[il * 512u + hk * 256u + i];
-    float v = p.vf.v[il * 512u + hk * 256u + i];
+    uint il = gl_WorkGroupID.x, hk = gl_WorkGroupID.y, col = gl_WorkGroupID.z;
+    uint i = gl_LocalInvocationIndex;
+    uint pos = p.pos + col;
+    rope256_table(pos, p.rope_scale);
+    uint fi = il * p.kstride + col * 512u + hk * 256u + i;
+    float k = p.kf.v[fi];
+    float v = p.vf.v[fi];
     float y = norm_rope256(k, p.kn.v[il * 256u + i], p.eps);
-    uint o = ((il * p.ctx + p.pos) * 2u + hk) * 256u + i;
+    uint o = ((il * p.ctx + pos) * 2u + hk) * 256u + i;
     p.kc.v[o] = float16_t(y);
     p.vc.v[o] = float16_t(v);
 }

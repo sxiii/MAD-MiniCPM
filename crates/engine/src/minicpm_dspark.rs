@@ -40,6 +40,10 @@ pub const N_VOCAB: u32 = 248_144;
 /// 256-entry vocab chunks of the argmax partials.
 pub const NCH: u32 = N_VOCAB.div_ceil(256);
 
+/// Most columns one [`DsparkDrafter::inject_cols_into`] call takes (a verify window's accepted
+/// columns; the ik / iv / g0 scratch is sized for this).
+pub const INJ_MAX: u64 = 16;
+
 fn miss(e: gguf::Error) -> gpu::Error {
     gpu::Error::Missing(e.to_string())
 }
@@ -77,6 +81,8 @@ struct InjectArgs {
     vc: u64,
     ctx: u32,
     pos: u32,
+    cols: u32,
+    kstride: u32,
     eps: f32,
     rope_scale: f32,
 }
@@ -256,6 +262,7 @@ impl DW {
 }
 
 /// One draft round's output: the 15 proposals and their confidences.
+#[derive(Clone, Debug)]
 pub struct DsparkOut {
     pub proposals: Vec<u32>,
     pub conf: Vec<f32>,
@@ -363,8 +370,8 @@ impl<'g> DsparkDrafter<'g> {
             + col(BLOCK as u64, 512) * 2 // kf vf
             + f16c(col(BLOCK as u64, 512) / 2) // kb vb
             + col(BLOCK as u64, 6144) * 3 // gate up h
-            + col(1, 2048) * 2 // g0 gg
-            + col(1, 512) * 2 * NL as u64 // ik iv (per layer)
+            + col(INJ_MAX, 2048) * 2 // g0 gg
+            + col(NL as u64 * INJ_MAX, 512) * 2 // ik iv (per layer, up to INJ_MAX columns)
             + col(NL as u64, 256) // kn5
             + col(BLOCK as u64, N_VOCAB as u64) // logits
             + col(1, N_VOCAB as u64) // bias
@@ -395,10 +402,10 @@ impl<'g> DsparkDrafter<'g> {
         let gate = a(col(BLOCK as u64, 6144))?;
         let up = a(col(BLOCK as u64, 6144))?;
         let h = a(col(BLOCK as u64, 6144))?;
-        let g0 = a(col(1, 2048))?;
-        let gg = a(col(1, 2048))?;
-        let ik = a(col(NL as u64, 512))?;
-        let iv = a(col(NL as u64, 512))?;
+        let g0 = a(col(INJ_MAX, 2048))?;
+        let gg = a(col(INJ_MAX, 2048))?;
+        let ik = a(col(NL as u64 * INJ_MAX, 512))?;
+        let iv = a(col(NL as u64 * INJ_MAX, 512))?;
         let logits = a(col(BLOCK as u64, N_VOCAB as u64))?;
         let bias = a(col(1, N_VOCAB as u64))?;
         let part = a(BLOCK as u64 * NCH as u64 * 2 * 4)?;
@@ -543,19 +550,56 @@ impl<'g> DsparkDrafter<'g> {
     /// `feats` is a device address (the target's tap buffer in serving, the BAR staging buffer in
     /// the parity tests).
     pub fn inject_into(&mut self, r: &mut Recorder<'_>, feats: u64, pos: u32) {
+        self.inject_cols_into(r, feats, 10240, pos, 1);
+    }
+
+    /// Inject `n` committed tokens whose features lie back to back at `taps` ([n][5 · 2048], column
+    /// stride `x_col` floats) into the drafter's cache at cells `pos .. pos + n - 1`: the accepted
+    /// columns of a verify window, read straight from the target's window tap buffer.
+    pub fn inject_cols_into(&mut self, r: &mut Recorder<'_>, taps: u64, x_col: u64, pos: u32, n: u32) {
+        assert!((1..=INJ_MAX as u32).contains(&n), "inject up to {INJ_MAX} columns");
         let w = self.w;
         let (g0, gg, ik, iv) = (self.g0, self.gg, self.ik, self.iv);
-        self.mv(r, GgmlType::Q8_0, w.fc, 10240, 2048, feats, g0, &Batch::ONE);
+        let ls = INJ_MAX as u64 * 512 * 4; // per-layer stride of ik / iv
+        self.mv(
+            r,
+            GgmlType::Q8_0,
+            w.fc,
+            10240,
+            2048,
+            taps,
+            g0,
+            &Batch::cols(n, x_col as u32, 2048),
+        );
         r.barrier();
-        self.rms(r, g0, w.enc_n, gg, 1);
+        self.rms(r, g0, w.enc_n, gg, n);
         for il in 0..NL as usize {
-            self.mv(r, GgmlType::Q8_0, w.k[il], 2048, 512, gg, ik + il as u64 * 512 * 4, &Batch::ONE);
-            self.mv(r, GgmlType::Q8_0, w.v[il], 2048, 512, gg, iv + il as u64 * 512 * 4, &Batch::ONE);
+            let y = ik + il as u64 * ls;
+            self.mv(
+                r,
+                GgmlType::Q8_0,
+                w.k[il],
+                2048,
+                512,
+                gg,
+                y,
+                &Batch::cols(n, 2048, 512),
+            );
+            self.mv(
+                r,
+                GgmlType::Q8_0,
+                w.v[il],
+                2048,
+                512,
+                gg,
+                iv + il as u64 * ls,
+                &Batch::cols(n, 2048, 512),
+            );
         }
         r.barrier();
         r.dispatch(
             &self.k_inject,
-            [NL, N_KV, 1],
+            [NL, N_KV, n],
             &InjectArgs {
                 kf: self.ik,
                 vf: self.iv,
@@ -564,6 +608,8 @@ impl<'g> DsparkDrafter<'g> {
                 vc: self.vc,
                 ctx: self.ctx,
                 pos,
+                cols: n,
+                kstride: (ls / 4) as u32,
                 eps: self.eps,
                 rope_scale: self.rope_scale,
             },
@@ -791,6 +837,34 @@ impl<'g> DsparkDrafter<'g> {
         let addr = self.feats.addr;
         let mut r = self.gpu.record(self.timed)?;
         self.inject_into(&mut r, addr, pos);
+        self.gpu.run(&r.finish()?)?;
+        Ok(())
+    }
+
+    /// Records-and-runs one inject of `n` columns whose features lie back to back at `taps`
+    /// ([n][5 · 2048]) into the drafter's cache at `pos .. pos + n - 1` (a verify window's accepted
+    /// columns, read from the target's window tap buffer).
+    pub fn inject_cols_run(&mut self, taps: &[f32], pos: u32) -> Result<()> {
+        let n = taps.len() / (NL as usize * 2048);
+        assert!((1..=INJ_MAX as usize).contains(&n));
+        let addr = self.feats.addr;
+        let sz = taps.len() * 4;
+        assert!(sz <= INJ_MAX as usize * NL as usize * 2048 * 4);
+        // SAFETY: the GPU is idle between runs.
+        let b = unsafe { self.feats.bytes_mut() };
+        b[..sz].copy_from_slice(bytemap(taps));
+        let mut r = self.gpu.record(self.timed)?;
+        self.inject_cols_into(&mut r, addr, NL as u64 * 2048, pos, n as u32);
+        self.gpu.run(&r.finish()?)?;
+        Ok(())
+    }
+
+    /// Records-and-runs an inject of `n` columns whose features lie at the device address `taps`
+    /// ([n][x_col floats]) into the drafter's cache at `pos .. pos + n - 1` (a verify window's
+    /// accepted columns, read straight from the target's window tap buffer).
+    pub fn inject_cols_from(&mut self, taps: u64, x_col: u64, pos: u32, n: u32) -> Result<()> {
+        let mut r = self.gpu.record(self.timed)?;
+        self.inject_cols_into(&mut r, taps, x_col, pos, n);
         self.gpu.run(&r.finish()?)?;
         Ok(())
     }
