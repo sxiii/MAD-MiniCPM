@@ -283,6 +283,45 @@ pub fn position_index(i: usize, j: usize, pos_h: usize, pos_w: usize) -> usize {
     (70 * i / pos_h) * 70 + (70 * j / pos_w)
 }
 
+/// Position indices of all patches, row-major (`positions[i · pos_w + j]`).
+pub fn positions(patch_h: usize, patch_w: usize) -> Vec<usize> {
+    (0..patch_h)
+        .flat_map(|i| (0..patch_w).map(move |j| position_index(i, j, patch_h, patch_w)))
+        .collect()
+}
+
+/// The vit_merger window reorder (`mtmd-subcontext.cpp`): the `k`-th 2 × 2 window of a `patch_w`-wide
+/// grid, row-major over windows, lists its four patches `(2i)·pw+2wj … (2i+1)·pw+2wj+1`.
+pub fn window_idx(patch_w: usize, patch_h: usize) -> Vec<usize> {
+    let mut v = Vec::with_capacity(patch_w * patch_h);
+    for i in 0..patch_h / 2 {
+        for j in 0..patch_w / 2 {
+            let p = (2 * i) * patch_w + 2 * j;
+            v.extend_from_slice(&[p, p + 1, p + patch_w, p + patch_w + 1]);
+        }
+    }
+    v
+}
+
+/// The inverse of [`window_idx`]: `inv[t]` is where patch `t` sits in the window-major order.
+pub fn inv_window_idx(patch_w: usize, patch_h: usize) -> Vec<usize> {
+    let mut inv = vec![0usize; patch_w * patch_h];
+    for (new, &t) in window_idx(patch_w, patch_h).iter().enumerate() {
+        inv[t] = new;
+    }
+    inv
+}
+
+/// A 2 × 2 downsample gather (`make_ds_idx` in `mtmd-subcontext.cpp`): output cell `i · ds_w + j` of a
+/// `ds_h × ds_w` grid reads input row `(2i + off_r) · stride_w + (2j + off_c)`.
+pub fn ds_idx(off_r: usize, off_c: usize, ds_h: usize, ds_w: usize, stride_w: usize) -> Vec<usize> {
+    (0..ds_h)
+        .flat_map(|i| {
+            (0..ds_w).map(move |j| (2 * i + off_r) * stride_w + 2 * j + off_c)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +405,26 @@ mod tests {
         let p = slice_plan(&cfg(), size(1400, 1400));
         assert_eq!(p.grid, size(3, 3));
         assert_eq!(p.slices.len(), 9);
+    }
+
+    #[test]
+    fn window_and_ds_indices() {
+        // 6 × 4 grid: windows row-major over (wi, wj)
+        // 6 wide × 4 tall → 3 × 2 windows
+        assert_eq!(
+            window_idx(6, 4),
+            [0, 1, 6, 7, 2, 3, 8, 9, 4, 5, 10, 11, 12, 13, 18, 19, 14, 15, 20, 21, 16, 17, 22, 23]
+        );
+        let inv = inv_window_idx(6, 4);
+        assert_eq!((inv[4], inv[10], inv[16]), (8, 10, 20));
+        // 2 × 2 patches → one window
+        assert_eq!(window_idx(2, 2), [0, 1, 2, 3]);
+        // ds on a 6-wide row grid: cell (0,0) reads row 0; offsets shift by 1 col / 1 row
+        assert_eq!(ds_idx(0, 0, 1, 1, 6), [0]);
+        assert_eq!(ds_idx(0, 1, 1, 1, 6), [1]);
+        assert_eq!(ds_idx(1, 0, 1, 1, 6), [6]);
+        assert_eq!(ds_idx(1, 1, 1, 1, 6), [7]);
+        assert_eq!(ds_idx(0, 0, 2, 2, 6), [0, 2, 12, 14]);
     }
 
     #[test]
