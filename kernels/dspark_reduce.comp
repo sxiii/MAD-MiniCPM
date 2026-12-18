@@ -62,7 +62,7 @@ void main() {
     // gather m_{i+1} = w1[prop_i]: one Q8_0 element per thread
     uint pk = sidx[0];
     uint b = t / 32u, lane = t % 32u;
-    uint64_t row = uint64_t(pk) * 272ul + uint64_t(b) * 34ul;
+    uint64_t row = uint64_t(p.w1) + uint64_t(pk) * 272ul + uint64_t(b) * 34ul;
     float d = float(F16R(row).v[0]);
     uint q = U8Buf(row + 2ul).v[lane];
     p.m.v[t] = d * float(int(q) - int(q >= 128u) * 256);

@@ -137,8 +137,10 @@ unsafe impl Args for SwigluArgs {}
 #[derive(Clone, Copy)]
 struct MArgs {
     w1: u64,
-    tok: u32,
+    /// f32[256] out. 8-byte fields first: the push-constant block is a scalar (packed) layout,
+    /// so a u32 between two u64s would shift `m` by 4 bytes.
     m: u64,
+    tok: u32,
     pad: u32,
 }
 unsafe impl Args for MArgs {}
@@ -790,8 +792,8 @@ impl<'g> DsparkDrafter<'g> {
             [1, 1, 1],
             &MArgs {
                 w1: self.w.w1,
-                tok: anchor,
                 m: self.mbuf,
+                tok: anchor,
                 pad: 0,
             },
         );
