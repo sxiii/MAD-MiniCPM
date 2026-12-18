@@ -174,7 +174,7 @@ The main GGUF has NO MTP tensors, so DSpark is the only speculation source.
 This is the "roof-off" lever: block-parallel drafting of 15 tokens with a 389M
 dense model should beat MTP depth-2 by a wide margin if acceptance holds.
 
-## 5. Vision tower (mmproj-model-f16.gguf) [X header read]
+## 5. Vision tower (mmproj-model-f16.gguf) [X done — GPU tower parity-verified, §10]
 
 ```
 general.architecture = clip, general.type = mmproj
@@ -190,6 +190,11 @@ SoViT-style tower (1152-dim, 27 blocks) + projector to 2048. MAD-Engine's
 1152/27 (likely, same SigLIP-SO400M family) and reuse; otherwise port kernels.
 Image slicing/tiling for MiniCPM-V: check `tools/mtmd/models/minicpmv.cpp`
 in llama.cpp for the slice scheme (native-res slicing into 448px tiles).
+
+**Result: same family — the qwen3vl `vit_*` kernels carry over** (with `NOROPE`
+/`ERF` specialization constants); the merger and the 592-wide patch conv needed
+new `vit47_*` kernels. The GPU tower (`engine::vit47`) is parity-verified
+against the fp32 oracle: **rel_l2 1.22e-3, cosine 0.999999** — see §10.
 
 ## 6. Port plan (MAD-Engine → MAD-MiniCPM)
 
@@ -222,13 +227,14 @@ Phase 4 (speculation = the speed) — DONE 2026-12-18, see §9:
 - [x] spec bench 340.9 tok/s (+37% vs baseline, 96% acceptance on loop text)
 - [ ] adaptive block size, margins tuning (bench/PROTOCOL.md B7-style runs)
 
-Phase 5 (vision) — in progress:
+Phase 5 (vision) — GPU tower DONE 2026-12-18, see §10:
 - [x] image slicing (llava-uhd port, mtmd minicpmv.cpp reference) + geometry
       unit tests
 - [x] mmproj load + CPU reference tower parity (127 tensors, worst rel_l2
       5.53e-3 vs mtmd dump)
-- [ ] GPU SoViT kernels (reuse vit_* from qwen3vl; verify biases, GELU-erf,
-      patch 14, window-attention merger)
+- [x] GPU SoViT tower: `engine::vit47` + 7 new `vit47_*` kernels + `NOROPE`/
+      `ERF` spec constants on `vit_qkv`/`vit_gelu` — parity rel_l2 1.22e-3,
+      cosine 0.999999 vs the fp32 oracle (gate 1e-2), 6.4 ms/tile (§10)
 - [ ] layout integration: suffix tok_embd_sep rows, M-RoPE image positions,
       VISION_START/END tokens
 
@@ -360,3 +366,77 @@ baseline (**+37%**), acceptance drafted 99 / accepted 95 (**96%**, mean
 will be lower. Draft is now ~48% of the round — the markov stage (15 ×
 full-vocab w2 matvec, 15 × 67 MB reads) is its bulk; further gains would come
 from trimming that or from window cost.
+
+**Update (same day)**: the `draft_run_n` fast path (4239f30 — the round only
+drafts the proposals the verify window will check) cut draft to 5.7–5.8
+ms/round: **351.5–352.6 tok/s** across runs (96% acceptance, mean
+3.88/round) — the 350+ target is met.
+
+## 10. Phase 5 — the SoViT vision tower on the GPU, parity-verified (2026-12-18) [X]
+
+`engine::vit47` runs the whole §5 tower — patch-14 conv → + SigLIP position
+rows → blocks 0..6 → vit_merger (window-4 attention + 2×2 downsample MLP) →
+blocks 7..26 → post-LN → final merger (gather 2×2 → 4608 → GELU-erf FFN →
+2048) — as one f16-operand graph, gated against the fp32 oracle
+(`reference::minicpmv_vit::Vit47`) by `minicpmv_vit_gpu`.
+
+**Parity (synthetic 112×112 tile → 64 patches → 16 ds tokens → 4 cells):
+rel_l2 1.22e-3, cosine 0.999999** — below the qwen3vl tower's 3.5e-3 noise
+floor on the same gemm stack (gate 1e-2). GPU encode 6.4 ms (min 5.9) per
+tile; weights 1047.7 MiB (Home::Device f16), scratch 8.8 MiB.
+
+Reuse: `gemm_f16`, `vit_ln`, `vit_qkv` (+ `NOROPE` spec constant — SoViT has
+no 2-D rope; q/k pass with bias, q carries 1/√72), `vit_attn` (full
+attention, coop-matrix, all 16 heads in one dispatch), `vit_gelu` (+ `ERF`
+spec constant — A&S 7.1.26 for the final merger's FFN), `vit_add`, pack16.
+New `vit47_*` kernels: `unfold` (patch-14 im2col → f16 tiles, K=592 = 588
+padded to 37 groups), `ln32` (1152 f32-out LN with residual fold + writeback),
+`ln46` (4608-wide LN → f16 tiles; 288 threads / 9 subgroups), `perm` (window
+reorder / inverse), `qkv_plain` (merger qkv bias + q scale, f32), `winattn`
+(window-4 attention, workgroup = (window, head), 288 threads), `dsgather`
+(2×2 corner-major cat + mean). The fused `[q;k;v]` weight/bias stacks are
+built row-wise on the host; the patch bias + position rows go up as per-token
+add rows (as qwen3vl). Geometry tables (positions, window_idx, inv_window_idx,
+both `ds_idx` pairs) are cached per (pw, ph) and uploaded bitcast as u32.
+
+### 10.1 The three bugs that ate the parity run
+
+1. **Scratch overflow** (c30288b): the activation tile `lay.t` was sized for
+   K=4608, but the merger's `ds_ffn_up` is **17216**-wide — its gelu wrote
+   1076 tile groups over a 590 KB hole. `Layout::new` now takes the widest K
+   of any matrix. (`mmproj_scan` had proved the weights clean: 0 f16
+   overflow/NaN/Inf across all 127 `v.*`/`mm.*` tensors.)
+2. **Missing dispatch barriers** (e50f2cc): RADV does NOT order two dispatches
+   in one command buffer — a producer needs an explicit `r.barrier()` before
+   the consumer reads. Four producer/consumer pairs in merger/project lacked
+   it (ln32→perm, out-add→inv-perm, mean-add→bias-add on the same rows,
+   ln32→dsgather); the permute read uninitialised `hr` (NaN bits) and every
+   embedding came back NaN. All-NaN with clean weights and bounds-safe
+   kernels is the signature of this race, not of an index bug.
+3. **The merger's stale pending** (ce1c7f2): the block graph carries each
+   FFN output as a *pending* (gemm result + bias) that the next ln folds into
+   the residual. The merger's `x` is complete (mean + FFN + bias all added),
+   but `record_upto` passed block 6's pending on — so block 7's ln1 folded
+   the merger's STALE `ds_ffn_down` output (still in `lay.c`) with block 6's
+   bias: a double-add of the FFN. Every value stayed finite (valid memory)
+   but the residual was poisoned from block 7 on: rel_l2 3.61e-1, cosine
+   0.933, max|x| climbing 6.2 → 46.7 across the post-merger blocks.
+   Finite-but-wrong after a clean kernel audit = look at the wiring, not the
+   shaders.
+
+### 10.2 The bisection tool
+
+`VIT47_BISECT=1` runs the tower stage by stage (`record_upto`, each stage its
+own command buffer) and compares every stage against the reference's traced
+intermediates: stage 0 = `pos_embed`; block stages = `ffn_inp-N` (after block
+N the GPU residual carries the attention output but not the FFN's — that is
+the pending); merger = `vit_merger_ds_out`; the last stage = the embeddings.
+Per stage it prints rel_l2 + cosine + max|x| + non-finite count, so the next
+failure localises itself in one run. `scripts/test-phase45.sh` auto-reruns
+the parity step with the env set; `bisect_stage()` is the public unit.
+
+### 10.3 What is left in phase 5
+
+Layout integration (decoder/serving): suffix `tok_embd_sep` rows (single:
+OV={0}; overview+slices: 10 rows), M-RoPE positions for the image cells,
+VISION_START/END tokens. The tower itself is done.
