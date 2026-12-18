@@ -2,6 +2,7 @@
 408 crates/engine/src/decode/prefill/layout.rs
 1162 crates/engine/src/minicpm_dspark.rs
 1492 crates/engine/src/minicpm.rs
+402 crates/engine/src/moe.rs
 468 crates/engine/src/spec/images.rs
 413 crates/engine/src/spec/machine.rs
 956 crates/engine/src/vit47.rs
