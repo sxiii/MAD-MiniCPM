@@ -52,6 +52,7 @@ if [[ -z ${BENCH_SERVER:-} ]]; then
     for i in $(seq 1 900); do
         grep -q "MiniCPM model loaded" "$OUT.log" && break
         grep -q "listening on" "$OUT.log" && ! grep -q "MiniCPM model loaded" "$OUT.log" && sleep 1
+        kill -0 $SRV 2>/dev/null || { echo "the server died at boot:"; tail -5 "$OUT.log"; exit 1; }
         sleep 1
     done
     grep -q "MiniCPM model loaded" "$OUT.log" || { echo "the model did not load in 900 s"; tail -5 "$OUT.log"; exit 1; }
