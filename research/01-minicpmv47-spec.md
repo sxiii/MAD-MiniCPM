@@ -633,6 +633,20 @@ and embedding rows. The good news from the code:
    `step_row` with dequantized rows at `[tp0 + k; 3]`, `tp0 = pos_0 + n_pos`.
    Section 1 passed by luck (the degenerate noise image hides position drift);
    section 2's identity oracle stays all-`step` (consistent by construction).
+   Fifth pass: **all green**. Section 1's KL collapsed 2.06e-1 → 2.25e-3
+   (rel-L2 4.32e-2, top-1 198/198) — the oracle's position lag was the
+   dominant noise; with the advanced tail positions the GPU decode sits at
+   the pure IQ4_XS noise floor. Section 2's discrimination sharpened: the
+   identity run sits 4.40e-2 from the correct oracle vs 2.25e-3 for the
+   correct one (~20×, the gate needs 1.5×), self-consistency 5.29e-5.
+   Section 3: same tokens between the GPU runs (3.22e-2), and the oracle KL
+   fell 5.28e-1 → 5.73e-2 — the same fix. Section 4: spec matches plain
+   `[198, 248068, 271, 248069]` from a clean state; acceptance 0% over 3
+   rounds — the synthetic LCG noise gives the drafter nothing to latch onto
+   (the bench's 71% was on the bench's prompt); the gate is token identity,
+   which the window verify guarantees regardless. `canvas_prompt` complete:
+   the canvas rows, the M-RoPE positions, the GPU tower and the speculation
+   driver all agree on the card.
 5. [~] **dspark + bench with an image** (the drafter's taps see image cells;
    check acceptance does not collapse), then serving on the MiniCPM worker.
    Bench done 2026-12-18: `canvas_spec_bench` in `minicpmv_vit_llm.rs` runs
