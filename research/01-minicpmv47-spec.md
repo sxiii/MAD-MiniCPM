@@ -945,3 +945,36 @@ window, so nothing is lost by reverting, and no implementation closes a gap this
 1..=4) and the kernels are generic at 1..=4 — a *narrower* adaptive window (2-3 columns when
 acceptance runs low) needs no kernel work, and the creative prompts' 144 tok/s is where it would
 pay. The wider direction is measured dead.
+
+## 17. Item 7 — the adaptive window (measured, closed: small real win)
+
+The window width became an EMA-driven ladder over the round's accepted/drafted fraction
+(`minicpm_spec.rs`): `acc_ema ≥ 0.55` → 4 columns, `≥ 0.35` → 3, below → 2. `EMA_DECAY = 0.7`, the
+estimate starts at 0.6 (a fresh engine runs wide) and persists across requests, so the width follows
+the recent prompt mix instead of ping-ponging per request. No kernel work: the window recordings are
+per width (`cmd_win[cols-1]`, 1..=4) and the kernels are generic there. The output stays the greedy
+reference at any width (§16's accept rule is column-local), so only speed moves.
+
+**The measurement** (text mode, 5 seeds, run 20261219-000144, vs the §15 item-8 run at parity):
+
+| prompt | width picked | baseline | adaptive | acceptance |
+|---|---|---|---|---|
+| photosynthesis | 4 (acc ~70%) | 245.4 | 240.2 | 69.5 → 70.0% |
+| short story | 3 (acc ~27% at 4 cols) | 144.4 | **145.9** | 26.8 → 36.9% |
+| history | 4 (acc ~50%) | 200.4 | 199.0 | 50.3 → 57.5% |
+| 2+2 | 4 (acc 83%) | 291.3 | 290.2 | 83.3% (unchanged) |
+
+The story improves +1.5% (all five seeds 146-147 vs 144-145 — consistent, not noise) and the
+acceptance shifts are mechanical (narrower windows draft less, so the ratio reads higher). Everything
+else is within the ±1-2% session-to-session noise (photosynthesis's seed-0 231 is a warm-up straggler;
+the other seeds sit 0.5-1% under baseline uniformly across all prompts, a clock-state offset, not a
+width effect — those prompts ran width 4, the identical path).
+
+**Why the gain is small**: at width 3 the round is cheaper but drafts one fewer token, and the
+story's true acceptance (~27%) is low enough that the width-3 column was rarely the marginal one.
+The feedback loop has a mild bias worth knowing about: at width 2-3 the acceptance it measures is
+*p1's*, which is higher than the wide-window average, so the EMA sits above the true prompt
+acceptance — the ladder is stable but settles one rung kinder than the raw number suggests.
+Tuning knobs remain (`MID_MIN`, `WIDE_MIN`, `EMA_DECAY`) and a width histogram in the stats would
+isolate the choice, but against item 9's measured 174-vs-223 aggregate headroom this is
+closed as a small win, not worth more on-card time.
