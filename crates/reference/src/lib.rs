@@ -11,6 +11,7 @@ pub mod dflash;
 pub mod dspark;
 pub mod dump;
 pub mod minicpm;
+pub mod minicpmv_vit;
 pub mod ops;
 pub mod vit;
 
