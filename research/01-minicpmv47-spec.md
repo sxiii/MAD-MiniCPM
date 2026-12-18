@@ -1104,3 +1104,39 @@ potential); the spec-on-batch direction is closed with the arithmetic above.
 A knob for later if concurrent latency matters: a short coalescing window after the first arrival
 (vLLM-style) would pack the first batch to 4 instead of solo+3 — at a few ms of single-request
 TTFT. Not measured, not shipped.
+
+## 21. Item 2 — the think-budget forced close on the MiniCPM worker (design)
+
+The Qwen4 route runs `budget::run`: the first generation stops when the budget is spent, the
+`\n</think>\n\n` tokens are forced to the sink, and a second run resumes from `prompt + think + forced`
+with the remaining `max_tokens` (`merge` folds the two runs' stats). The MiniCPM worker's
+`gen_one` is v1: `deliver()` cuts the slice at the budget and stops the loop — the block is left
+open and the answer never continues. A request with `thinking_budget_tokens` on this engine ends
+mid-thought.
+
+**The design** — two passes inside `gen_one`, mirroring `budget::run`'s contract:
+
+1. Extract the prompt-feed + generation-loop into a pass helper returning
+   `{ generated, cell, prompt_s, predicted_s, round_ms, eog_hit, sink_stopped, first_s }`. The
+   pass owns its own `reset` + cache `plan/restore` + prompt loop + round/step loop; the sink is
+   borrowed (`&mut dyn Sink`), the budget track optional.
+2. Pass 1 runs with the track. On `track.spent` (budget reached before `</think>`): truncate
+   `generated` to `think.len()` (a spec round can overshoot — account for exactly what the sink
+   saw), force `b.forced` through `deliver`, then pass 2 feeds `prompt + think + forced` as its
+   prompt with no track and the remaining `max_tokens`.
+3. Pass 2's re-feed is cheap by construction: pass 1's `save_b` already snapshotted the
+   conversation, so `cache.plan` resumes at the longest common prefix and only the tail is fed —
+   the prefix cache (item 8) and the budget (item 2) compose for free. The RNG stays aligned
+   (the restore skips `b` draws exactly as the cold path does) and the penalty history carries the
+   conversation.
+4. Stats merge like `budget::merge`: `predicted_s` sums, `round_ms` extends, `predicted_n` is the
+   union, `first_s` from pass 1, `eog` from pass 2.
+5. Scope: text-only requests only. A budgeted request with images keeps the v1 cut (the tower
+   rows and M-RoPE positions do not survive a re-feed without the canvas machinery; forcing an
+   open think block there is worse than the v1 cut, and the combination is rare). Documented.
+
+**Tests**: the pass arithmetic is host-visible — a budget-cut pass truncates to `think.len()`;
+a model that closes by itself (`Step::Closed`) changes nothing (the invariant `budget.rs` docs
+state); `max_tokens` exhaustion in pass 1 skips the force. The on-card check is one
+`thinking_budget_tokens` chat request with `--reasoning-budget` off: the answer must contain the
+forced close and continue after it.
