@@ -212,11 +212,6 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
         i += 1;
     }
     let prompt_s = t_prompt.elapsed().as_secs_f64();
-    // the prompt boundary slot (text-only): the GDN states of the whole prompt, pending until the
-    // generation's slot commits the cache (a request that fails from here leaves the old cache)
-    if req.images.is_empty() {
-        gpu_stop!(shop.cache.save_a(shop.g, &shop.driver, cell), sink);
-    }
     // the generation: the last prompt step's sample is the first generated token
     let mut track = req.think_budget.clone().map(Track::new);
     let mut think: Vec<u32> = Vec::new();
@@ -238,6 +233,13 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
             }
             sent = generated.len();
         }
+    }
+    // the prompt boundary slot (text-only): the GDN states of the whole prompt, pending until the
+    // generation's slot commits the cache (a request that fails from here leaves the old cache).
+    // After the first token's delivery — the snapshot is host-side work on an unchanged state
+    // (no step has run since the prompt), and the cold path's TTFT must not pay for it
+    if req.images.is_empty() {
+        gpu_stop!(shop.cache.save_a(shop.g, &shop.driver, cell), sink);
     }
     while generated.len() < req.max_tokens && !sink_stopped && !eog_hit && !cancel.load(Ordering::Relaxed)
     {

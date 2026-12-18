@@ -883,5 +883,12 @@ stuck at ~146 ms (21 temp allocations per restore). The fix is the persistent st
 above: one GTT allocation per snapshot kind for the whole conversation, the engine records into
 them and the worker submits one pass.
 
-**Expected on-card:** text ttft back to the baseline (~80 ms), multiturn ttft at the restore cost
-(~90 MiB of GTT copies, a few ms) plus the new suffix's prefill; `cache_n` unchanged.
+**Second run, after the staging fix** (2026-12-18): text ttft 93.8/85.6 ms vs the 86.2/78.0 ms
+baseline — a flat +7.5 ms on every prompt, the 63 MiB slot-A copy itself (~8.4 GB/s) still sitting
+before the first token; multiturn ttft 98.3/114.7/114.6/405.6 ms (was 121/146/146/437). The last
+two fixes: the slot-A save moves *after* the first generated token's delivery (the token is already
+sampled by the last prompt step and the state is unchanged until the first generation step — the
+cold path's TTFT stops paying for a snapshot of this very run), which should take the text ttft
+back to the baseline (pending the confirming run). The 405 ms turn is reply re-tokenisation drift
+(the cache hits 214 of 307 tokens, `prompt_n` 93) — the resume rule's known fallback, not
+overhead.
