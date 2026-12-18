@@ -23,5 +23,5 @@ clang++ -O2 -std=c++17 -Wno-deprecated-declarations \
   -L"$L/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$L/build/bin" \
   -o tensor-dump-vk
 # the vision oracle (TODO V2): mtmd on the reference build
-cxx vision-dump.cpp vision-dump -I"$L/tools/mtmd"
+cxx vision-dump.cpp vision-dump -I"$L/tools/mtmd" -lmtmd
 echo built "$(pwd)/tensor-dump" "$(pwd)/mtp-dump" "$(pwd)/dspark-dump" "$(pwd)/vision-dump"

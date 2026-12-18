@@ -303,6 +303,8 @@ pub struct MiniCpmDecoder<'g, 'm> {
     wtaps: u64,
     wlogits: u64,
     wcand: u64,
+    /// window parity bisection: `[layer][xn|mix|res|ffn][cols][2048]` f32
+    wsnap: u64,
 }
 
 impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
@@ -357,6 +359,8 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         // per-layer intermediates for parity bisection: [layer][xn|mix|res|ffn][2048] f32
         let snap_b = N_LAYER as u64 * 4 * 2048 * 4;
         let feat_b = 5 * 2048 * 4;
+        // window parity bisection: [layer][slot][cols][2048]
+        let wsnap_b = N_LAYER as u64 * 4 * WIN_COLS as u64 * 2048 * 4;
         // verify window (phase 4): per-column copies of every scratch, the GDN commit stores and the taps
         let cw = WIN_COLS as u64;
         let moe_col_b = MoeScratch::BYTES.iter().sum::<u64>() - 16; // sgate: one float per column, shared
@@ -371,8 +375,8 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             + (n_gdn * GdnStore::BYTES.iter().sum::<u64>()); // commit stores
         // slack for the arena's 256-byte alignment padding of the ~35 small allocations
         const SLACK: u64 = 8 << 20;
-        gpu.check_budget(Heap::Device, states_b + kv_b + scratch_b + snap_b + feat_b + win_b + SLACK, 1 << 30)?;
-        let mut arena = gpu.arena(Heap::Device, states_b + kv_b + scratch_b + snap_b + feat_b + win_b + SLACK)?;
+        gpu.check_budget(Heap::Device, states_b + kv_b + scratch_b + snap_b + feat_b + win_b + wsnap_b + SLACK, 1 << 30)?;
+        let mut arena = gpu.arena(Heap::Device, states_b + kv_b + scratch_b + snap_b + feat_b + win_b + wsnap_b + SLACK)?;
         let mut a = |sz: u64| arena.alloc(sz).map(|s| s.addr);
 
         let states = a(states_b)?;
@@ -416,6 +420,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         let cand = a(cand_bytes(N_VOCAB))?;
         let snap = a(snap_b)?;
         let feat = a(feat_b)?;
+        let wsnap = a(wsnap_b)?;
 
         // verify window scratch (phase 4)
         let sgate = a(MoeScratch::BYTES[11])?; // 4 floats fit in the 16 bytes
@@ -510,6 +515,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             cand,
             snap,
             feat,
+            wsnap,
             snap_trace: false,
             cmd: None,
             cmd_win: Default::default(),
@@ -835,6 +841,19 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
     fn record_window_into(&self, r: &mut Recorder<'g>, cols: u32) -> Result<()> {
         let step = self.step.addr;
         let (wres, wxn, wpn, whn, wmix, wffn) = (self.wres, self.wxn, self.wpn, self.whn, self.wmix, self.wffn);
+        // parity bisection: the window's per-layer, per-column intermediates go to `wsnap` when enabled
+        // (the same slots and order as the plain step's `snap`: xn | mix | res | ffn)
+        let snapb = &self.arena.buffer;
+        let base = self.base();
+        let wsnap = |r: &mut Recorder<'_>, src: u64, il: usize, slot: usize| {
+            if self.snap_trace {
+                for c in 0..cols as u64 {
+                    let dst = self.wsnap + ((il * 4 + slot) as u64 * cols as u64 + c) * 2048 * 4;
+                    r.copy(snapb, src + c * 2048 * 4 - base, snapb, dst - base, 2048 * 4);
+                }
+                r.barrier();
+            }
+        };
         let rms = |r: &mut Recorder<'_>, x: u64, w: u64, y: u64, eps: f32| {
             r.dispatch(&self.rms, [1, cols, 1], &RmsArgs { x, w, y, eps, pad: 0 });
             r.barrier();
@@ -851,6 +870,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         let mut attn_i = 0usize;
         for (il, l) in self.layers.iter().enumerate() {
             rms(r, x, l.attn_norm, wxn, self.eps);
+            wsnap(r, wxn, il, 0);
             match &l.mixer {
                 Mixer::Gdn(g) => {
                     let state = self.states + gdn_i as u64 * GdnState::BYTES;
@@ -866,10 +886,13 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
                     r.barrier();
                 }
             }
+            wsnap(r, wmix, il, 1);
             axpy(r, wmix);
+            wsnap(r, wres, il, 2);
             rms(r, wres, l.post_norm, wpn, self.eps);
             self.moe.record_cols(r, &self.mv, &l.moe, &self.wmoe, wpn, wffn, cols);
             r.barrier();
+            wsnap(r, wffn, il, 3);
             axpy(r, wffn);
             // DSpark feature tap: after layers 3/11/19/27/35, per column ([cols][5][2048])
             if let Some(t) = il.checked_sub(3).filter(|d| d % 8 == 0).map(|d| d / 8) {
@@ -1232,9 +1255,11 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             .collect())
     }
 
-    /// Toggles the per-layer intermediate recording and re-records the step.
+    /// Toggles the per-layer intermediate recording, re-records the step and invalidates the
+    /// window recordings (the snapshot copies are baked into the recorded commands).
     pub fn set_snap(&mut self, on: bool) -> Result<()> {
         self.snap_trace = on;
+        self.cmd_win = Default::default();
         self.record()
     }
 
@@ -1255,6 +1280,19 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         let mut b = vec![0u8; N_LAYER * 4 * 2048 * 4];
         self.gpu
             .download(&self.arena.buffer, self.snap - self.base(), &mut b)?;
+        Ok(b
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect())
+    }
+
+    /// Per-layer intermediates of the last window: `[layer][xn|mix|res|ffn][cols] × 2048` f32,
+    /// the same slots as [`MiniCpmDecoder::dump_snapshots`]. Requires `set_snap(true)` before the
+    /// window was recorded (or the first [`MiniCpmDecoder::window`] call after it).
+    pub fn dump_wsnap(&self, cols: usize) -> Result<Vec<f32>> {
+        let mut b = vec![0u8; N_LAYER * 4 * cols * 2048 * 4];
+        self.gpu
+            .download(&self.arena.buffer, self.wsnap - self.base(), &mut b)?;
         Ok(b
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))

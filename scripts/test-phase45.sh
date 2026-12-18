@@ -111,6 +111,12 @@ step "GPU: DSpark drafter parity (dumped feats → GPU drafter vs llama.cpp path
 cargo test -p engine --release --test minicpm_dspark -- --ignored --nocapture --test-threads=1
 sync
 
+step "GPU: verify-window bisection (per-layer x per-column trace vs plain steps)"
+# Prints the first layer / slot / column where the window diverges from the plain steps —
+# run this when win_parity's samples differ. Does not fault (same path as win_parity).
+cargo test -p engine --release --test minicpm_spec minicpm_win_bisect -- --ignored --nocapture
+sync
+
 step "GPU: verify-window bit parity (CONSERVATIVE matvec: MV_WAVE4=32 MV_NARROW= MVD=0)"
 # First attempt with the conservative matvec forms (skeleton wave32, no narrow VLPR rules, no
 # rows-walking): if the page fault came from a 4-column wave64/narrow variant for a MiniCPM-only

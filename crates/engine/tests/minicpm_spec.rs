@@ -121,6 +121,115 @@ fn minicpm_win_parity() {
     dw.free(&g);
 }
 
+fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
+    let (mut num, mut den) = (0f64, 0f64);
+    for (i, j) in a.iter().zip(b) {
+        let d = *i as f64 - *j as f64;
+        num += d * d;
+        den += *j as f64 * *j as f64;
+    }
+    num.sqrt() / (den.sqrt() + 1e-12)
+}
+
+/// Bisection for [`minicpm_win_parity`]: runs the same first window as the parity test, but with
+/// the per-layer intermediates traced on both sides — the plain steps of the window's tokens (one
+/// snapshot per column) and the window itself (one per column) — and prints the first layer / slot
+/// / column where they diverge. Slots: 0 = attn-normed input, 1 = mixer output, 2 = after residual
+/// add, 3 = MoE output.
+#[test]
+#[ignore = "needs the GPU"]
+fn minicpm_win_bisect() {
+    let Some(path) = model_path() else {
+        eprintln!("skip: MiniCPM GGUF not found");
+        return;
+    };
+    let model = gguf::Model::open(&path).unwrap();
+    let cfg = model::Config::from_gguf(&model).unwrap();
+    assert!(cfg.minicpm, "not a qwen35moe model");
+    let tok = tokenizer::Tokenizer::from_gguf(&model).unwrap();
+    let ids = tok.encode(PROMPT, false);
+    let prm = SampleParams::greedy();
+
+    let g = Gpu::new().unwrap();
+    let (dw, _) = load(&g, &model, 1 << 30).unwrap();
+    let mut dec = MiniCpmDecoder::new(
+        &g, &dw, &model, 4096, cfg.rms_eps, cfg.rope_freq_base as f32, false,
+    )
+    .unwrap();
+    let replay = |dec: &mut MiniCpmDecoder<'_, '_>| {
+        dec.reset().unwrap();
+        let mut out = dec.step(ids[0], 0, &prm).unwrap();
+        for (i, &id) in ids.iter().enumerate().skip(1) {
+            out = dec.step(id, i as u32, &prm).unwrap();
+        }
+        out
+    };
+
+    // 1. the plain run's first four generated tokens (the window's columns)
+    let out = replay(&mut dec);
+    let pos = ids.len() as u32;
+    let mut gens = vec![out.token];
+    for i in 1..4 {
+        let o = dec.step(*gens.last().unwrap(), pos + i as u32, &prm).unwrap();
+        gens.push(o.token);
+    }
+    eprintln!("columns: {gens:?} at pos {pos}");
+
+    // 2. plain reference: trace the snapshot after each of the four plain steps
+    dec.set_snap(true).unwrap();
+    let out = replay(&mut dec);
+    assert_eq!(out.token, gens[0]);
+    let mut refs = Vec::new();
+    for (i, &t) in gens.iter().enumerate() {
+        let o = dec.step(t, pos + i as u32, &prm).unwrap();
+        assert_eq!(o.token, *gens.get(i + 1).unwrap_or(&0));
+        refs.push(dec.dump_snapshots().unwrap());
+    }
+
+    // 3. the window itself, traced
+    let out = replay(&mut dec);
+    assert_eq!(out.token, gens[0]);
+    let outs = dec.window(&gens, pos, &prm).unwrap();
+    let ws = dec.dump_wsnap(4).unwrap();
+    for (c, o) in outs.iter().enumerate() {
+        eprintln!("window col {c}: {} (plain {})", o.token, gens.get(c + 1).unwrap_or(&0));
+    }
+
+    // 4. report every (layer, slot) whose columns diverge beyond noise
+    let n_layer = refs[0].len() / (4 * 2048);
+    let mut first: Option<(usize, usize, usize, f64)> = None;
+    for il in 0..n_layer {
+        for slot in 0..4 {
+            let mut worst = (0usize, 0f64);
+            for c in 0..4 {
+                let a = &refs[c][(il * 4 + slot) * 2048..][..2048];
+                let b = &ws[(il * 4 + slot) * 4 * 2048 + c * 2048..][..2048];
+                let r = rel_l2(b, a);
+                if r > worst.1 {
+                    worst = (c, r);
+                }
+            }
+            if worst.1 > 1e-4 {
+                eprintln!("layer {il:2} slot {slot} ({}): col {} rel_l2 {:.3e}",
+                    ["xn", "mix", "res", "ffn"][slot], worst.0, worst.1);
+                if first.is_none() {
+                    first = Some((il, slot, worst.0, worst.1));
+                }
+            }
+        }
+    }
+    match first {
+        Some((il, slot, c, r)) => eprintln!(
+            "FIRST DIVERGENCE: layer {il} slot {} column {c} rel_l2 {r:.3e}",
+            ["xn", "mix", "res", "ffn"][slot]
+        ),
+        None => eprintln!("no divergence beyond 1e-4 — window matches plain everywhere"),
+    }
+
+    dec.destroy();
+    dw.free(&g);
+}
+
 #[test]
 #[ignore = "needs the GPU"]
 fn minicpm_spec_bench() {
