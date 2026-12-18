@@ -182,7 +182,9 @@ fn minicpm_win_bisect() {
     let mut refs = Vec::new();
     for (i, &t) in gens.iter().enumerate() {
         let o = dec.step(t, pos + i as u32, &prm).unwrap();
-        assert_eq!(o.token, *gens.get(i + 1).unwrap_or(&0));
+        if let Some(&want) = gens.get(i + 1) {
+            assert_eq!(o.token, want);
+        }
         refs.push(dec.dump_snapshots().unwrap());
     }
 
