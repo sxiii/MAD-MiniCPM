@@ -73,13 +73,23 @@ cargo test -p reference --release --test minicpmv_vit -- --ignored --nocapture
 # ---------------------------------------------------------------- GPU (needs free VRAM)
 step "GPU: preflight — VRAM must be nearly free"
 rocm-smi --showmemuse 2>/dev/null | grep -i 'VRAM%' || true
-read -r -p "GPU tests need ~20 GB free VRAM. Continue? [y/N] " ans
+read -r -p "GPU tests need ~20 GB free VRAM (stop the qwen4 server first). Continue? [y/N] " ans
 case "$ans" in [yY]*) ;; *) echo "skipping GPU tests"; exit 0 ;; esac
 
+# One test per process, serially: two decoders in parallel OOM each other (and a GPU page
+# fault in one takes the whole card down with it).
 step "GPU: DSpark drafter parity (dumped feats → GPU drafter vs llama.cpp path)"
-cargo test -p engine --release --test minicpm_dspark -- --ignored --nocapture
+cargo test -p engine --release --test minicpm_dspark -- --ignored --nocapture --test-threads=1
 
-step "GPU: verify-window bit parity + spec bench (target 350+ tok/s vs 249 baseline)"
-cargo test -p engine --release --test minicpm_spec -- --ignored --nocapture
+step "GPU: verify-window bit parity"
+# First attempt with the conservative matvec forms (skeleton wave32, no narrow VLPR rules, no
+# rows-walking): if the 2026-12-18 page fault came from a 4-column wave64/narrow variant for a
+# MiniCPM-only shape, this pass. If it passes and the default run below faults, the bug is in
+# exactly the knob you removed. If it faults too, capture: sudo dmesg | grep -iE 'amdgpu|fault' | tail -30
+MV_WAVE4=32 MV_NARROW= MVD=0 cargo test -p engine --release --test minicpm_spec minicpm_win_parity -- --ignored --nocapture --test-threads=1
+cargo test -p engine --release --test minicpm_spec minicpm_win_parity -- --ignored --nocapture --test-threads=1
+
+step "GPU: spec bench (target 350+ tok/s vs 249 baseline)"
+cargo test -p engine --release --test minicpm_spec minicpm_spec_bench -- --ignored --nocapture --test-threads=1
 
 step "done"
