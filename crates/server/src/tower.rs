@@ -143,6 +143,7 @@ pub fn cells<'a>(images: &'a [ImageInput], rows: &'a [Rows]) -> Vec<ImageCells<'
             grid: im.px.grid(),
             id: im.id,
             rows: r,
+            canvas: None,
         })
         .collect()
 }

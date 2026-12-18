@@ -16,18 +16,18 @@ use gguf::Model;
 /// MiniCPM-V 4.7 mmproj hyperparameters. Like [`super::Config`] this refuses anything else.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config47 {
-    pub patch: usize,      // 14
-    pub image_size: usize, // 448: overview tile side, and the slicing budget
-    pub width: usize,      // 1152: SoViT width
-    pub ff: usize,         // 4304
-    pub layers: usize,     // 27
-    pub heads: usize,      // 16
-    pub head_dim: usize,   // 72
-    pub proj: usize,       // 2048: language-model width
+    pub patch: usize,        // 14
+    pub image_size: usize,   // 448: overview tile side, and the slicing budget
+    pub width: usize,        // 1152: SoViT width
+    pub ff: usize,           // 4304
+    pub layers: usize,       // 27
+    pub heads: usize,        // 16
+    pub head_dim: usize,     // 72
+    pub proj: usize,         // 2048: language-model width
     pub scale_factor: usize, // 4: total merge 2×2 (vit_merger ds) × 2×2 (final merger)
-    pub max_slice: usize,  // 9
-    pub insert_lid: usize, // 6: layers 0..6 before vit_merger, 7..27 after (wa_layer_indexes[0])
-    pub eps: f32,          // 1e-6
+    pub max_slice: usize,    // 9
+    pub insert_lid: usize,   // 6: layers 0..6 before vit_merger, 7..27 after (wa_layer_indexes[0])
+    pub eps: f32,            // 1e-6
     pub mean: [f32; 3],
     pub std: [f32; 3],
 }
@@ -90,7 +90,14 @@ impl Config47 {
         };
         let gelu = m.kv("clip.use_gelu").and_then(|v| v.as_bool()) == Some(true);
         let shape = (
-            c.patch, c.image_size, c.width, c.ff, c.layers, c.heads, c.proj, c.scale_factor,
+            c.patch,
+            c.image_size,
+            c.width,
+            c.ff,
+            c.layers,
+            c.heads,
+            c.proj,
+            c.scale_factor,
         );
         if shape != (14, 448, 1152, 4304, 27, 16, 2048, 4) || !gelu || insert_lid != 6 {
             return Err(Error(format!(
@@ -314,9 +321,7 @@ pub fn inv_window_idx(patch_w: usize, patch_h: usize) -> Vec<usize> {
 /// `ds_h × ds_w` grid reads input row `(2i + off_r) · stride_w + (2j + off_c)`.
 pub fn ds_idx(off_r: usize, off_c: usize, ds_h: usize, ds_w: usize, stride_w: usize) -> Vec<usize> {
     (0..ds_h)
-        .flat_map(|i| {
-            (0..ds_w).map(move |j| (2 * i + off_r) * stride_w + 2 * j + off_c)
-        })
+        .flat_map(|i| (0..ds_w).map(move |j| (2 * i + off_r) * stride_w + 2 * j + off_c))
         .collect()
 }
 
@@ -380,11 +385,7 @@ impl SlicePlan {
             cx * cy
         };
         let mut v = vec![tile(self.overview)];
-        v.extend(
-            self.slices
-                .iter()
-                .map(|s| tile(Size { w: s.w, h: s.h })),
-        );
+        v.extend(self.slices.iter().map(|s| tile(Size { w: s.w, h: s.h })));
         v
     }
 
@@ -538,10 +539,30 @@ mod tests {
         assert_eq!(
             p.slices,
             vec![
-                Slice { x: 0, y: 0, w: 504, h: 392 },
-                Slice { x: 504, y: 0, w: 504, h: 392 },
-                Slice { x: 0, y: 392, w: 504, h: 392 },
-                Slice { x: 504, y: 392, w: 504, h: 392 },
+                Slice {
+                    x: 0,
+                    y: 0,
+                    w: 504,
+                    h: 392
+                },
+                Slice {
+                    x: 504,
+                    y: 0,
+                    w: 504,
+                    h: 392
+                },
+                Slice {
+                    x: 0,
+                    y: 392,
+                    w: 504,
+                    h: 392
+                },
+                Slice {
+                    x: 504,
+                    y: 392,
+                    w: 504,
+                    h: 392
+                },
             ]
         );
         // overview 63 + 4 × 63 = 315 cells (+ suffix rows)
@@ -557,7 +578,14 @@ mod tests {
         assert_eq!(p.grid, size(3, 1));
         assert_eq!(p.refined, size(2520, 224));
         assert_eq!(p.slices.len(), 3);
-        assert!(p.slices.iter().all(|s| *s == Slice { x: 0, y: 0, w: 840, h: 224 } || s.w == 840));
+        assert!(p.slices.iter().all(|s| *s
+            == Slice {
+                x: 0,
+                y: 0,
+                w: 840,
+                h: 224
+            }
+            || s.w == 840));
         let (cx, cy) = cfg().cells(840, 224);
         assert_eq!((cx, cy), (15, 4));
     }
@@ -577,7 +605,10 @@ mod tests {
         // 6 wide × 4 tall → 3 × 2 windows
         assert_eq!(
             window_idx(6, 4),
-            [0, 1, 6, 7, 2, 3, 8, 9, 4, 5, 10, 11, 12, 13, 18, 19, 14, 15, 20, 21, 16, 17, 22, 23]
+            [
+                0, 1, 6, 7, 2, 3, 8, 9, 4, 5, 10, 11, 12, 13, 18, 19, 14, 15, 20, 21, 16, 17, 22,
+                23
+            ]
         );
         let inv = inv_window_idx(6, 4);
         assert_eq!((inv[4], inv[10], inv[16]), (8, 10, 20));
@@ -596,7 +627,10 @@ mod tests {
         // 36×28 patch grid → index in the 70×70 table
         assert_eq!(position_index(0, 0, 28, 36), 0);
         assert_eq!(position_index(27, 35, 28, 36), 67 * 70 + 68); // floor(70·27/28), floor(70·35/36)
-        assert_eq!(position_index(14, 18, 28, 36), (70 * 14 / 28) * 70 + (70 * 18 / 36));
+        assert_eq!(
+            position_index(14, 18, 28, 36),
+            (70 * 14 / 28) * 70 + (70 * 18 / 36)
+        );
     }
 
     fn cfg() -> Config47 {
@@ -663,12 +697,8 @@ mod tests {
         let plan = slice_plan(&c, size(1000, 800));
         let suffixes = plan.suffixes();
         // one row per cell, tagged with the tile / sep row index
-        let tiles: Vec<Vec<f32>> = (0..5)
-            .map(|k| vec![k as f32; 63 * 2048])
-            .collect();
-        let sep: Vec<Vec<f32>> = (0..4)
-            .map(|r| vec![100.0 + r as f32; 2048])
-            .collect();
+        let tiles: Vec<Vec<f32>> = (0..5).map(|k| vec![k as f32; 63 * 2048]).collect();
+        let sep: Vec<Vec<f32>> = (0..4).map(|r| vec![100.0 + r as f32; 2048]).collect();
         let rows = canvas_rows(&c, &tiles, &suffixes, &sep);
         // 5 tiles × (63 cells + their sep rows): 2+2+3+2+1 = 10 → 325 rows
         assert_eq!(rows.len(), 325 * 2048);
@@ -718,10 +748,7 @@ mod tests {
         // tiles are all 504×392 → (9, 7) cells; canvas = 2·9 × 2·7, base = 99
         // entry layout: [ov 63 + 2 sep][s0 63 + 2][s1 63 + 3][s2 63 + 2][s3 63 + 1]
         assert_eq!(n_pos, 15);
-        assert_eq!(
-            pos.len(),
-            63 * 5 + 2 + 2 + 3 + 2 + 1
-        );
+        assert_eq!(pos.len(), 63 * 5 + 2 + 2 + 3 + 2 + 1);
         // overview stretched over the whole canvas: origin cell, then the tie-to-even rows
         assert_eq!(pos[0], [100, 99, 99]);
         assert_eq!(pos[27], [100, 99 + 6, 99]); // row 3 of 7 over canvas 14 → round(6.5) = 6

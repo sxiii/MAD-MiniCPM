@@ -151,7 +151,13 @@ fn image_prompt() {
                    id: u64,
                    n: usize,
                    depth: usize| {
-            let images = [ImageCells { at, grid, id, rows }];
+            let images = [ImageCells {
+                at,
+                grid,
+                id,
+                rows,
+                canvas: None,
+            }];
             generate_in(&w, dec, sess, toks, None, config(n, depth, &eog, &images)).unwrap()
         };
         // 1. llama.cpp's rows, plain decoding: the text side alone
@@ -495,6 +501,7 @@ fn video_prompt() {
                     grid: c.l.images[k].1,
                     id: ids[k],
                     rows: &rows[k * per..(k + 1) * per],
+                    canvas: None,
                 })
                 .collect();
             generate_in(&w, dec, sess, toks, None, config(n, depth, &eog, &images)).unwrap()

@@ -330,6 +330,7 @@ fn image_cancel() {
         grid,
         id: 1,
         rows: &rows,
+        canvas: None,
     }];
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &r.w.model, 1 << 30).unwrap();
@@ -407,6 +408,7 @@ fn image_near_limit() {
         grid,
         id: 1,
         rows: &rows,
+        canvas: None,
     }];
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &r.w.model, 1 << 30).unwrap();
@@ -458,6 +460,7 @@ fn image_near_limit() {
             grid,
             id: 2,
             rows: &rows,
+            canvas: None,
         },
     ];
     let c = r.go(&mut dec, &mut fresh, &p3, &im3, 4, 0);
@@ -588,6 +591,7 @@ fn scratch_handoff() {
         grid,
         id: 1,
         rows: &rows,
+        canvas: None,
     }];
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &r.w.model, 1 << 30).unwrap();

@@ -19,6 +19,42 @@ pub struct ImageCells<'a> {
     pub grid: Grid,
     pub id: u64,
     pub rows: &'a [f32],
+    /// MiniCPM-V 4.7 canvas layout (`crate::minicpmv_img`): the whole chunk — overview,
+    /// slices and the suffix rows — is not a token grid. `None` for the qwen3vl path.
+    pub canvas: Option<Canvas<'a>>,
+}
+
+/// A canvas chunk's layout: `cells` IMAGE_PAD cells with absolute M-RoPE positions
+/// (`pos`, precomputed with the first cell's position as `pos_0` — the `<image>` token
+/// sits one before), consuming `advance` text positions rather than `max(nx, ny)`.
+/// `(grid_x, grid_y)` is the slice tile grid (`(0, 0)` for a single tile) and joins the
+/// identity key.
+#[derive(Clone, Copy)]
+pub struct Canvas<'a> {
+    pub cells: u32,
+    pub pos: &'a [[u32; 3]],
+    pub advance: u32,
+    pub grid_x: u32,
+    pub grid_y: u32,
+}
+
+impl<'a> ImageCells<'a> {
+    /// Cells the image occupies in the prompt.
+    fn tokens(&self) -> usize {
+        match self.canvas {
+            Some(c) => c.cells as usize,
+            None => self.grid.tokens() as usize,
+        }
+    }
+
+    /// The second identity word distinguishing one image's layout: for a canvas the
+    /// cell count is the width and the tile grid packs into the height.
+    fn ident(&self) -> (u32, u32) {
+        match self.canvas {
+            Some(c) => (c.cells, c.grid_x + 16 * c.grid_y),
+            None => (self.grid.nx, self.grid.ny),
+        }
+    }
 }
 
 /// Ids at or above this stand for image cells in [`Plan::ident`] (the vocabulary ends far below).
@@ -55,7 +91,7 @@ impl<'a> Plan<'a> {
         let mut ident = prompt.to_vec();
         let mut end = 0;
         for im in images {
-            let n = im.grid.tokens() as usize;
+            let n = im.tokens();
             assert!(
                 im.at >= end && im.at + n < prompt.len(),
                 "image cells out of order or at the prompt's end"
@@ -69,15 +105,16 @@ impl<'a> Plan<'a> {
             );
             let cells = &mut ident[im.at..im.at + n];
             cells.fill(IDENT);
-            assert!(im.grid.nx < 1 << 19 && im.grid.ny < 1 << 28);
+            let (nx, ny) = im.ident();
+            assert!(nx < 1 << 19 && ny < 1 << 28);
             let key = [
                 0x9000_0000 | (im.id as u32 & 0x0fff_ffff),
                 0xa000_0000 | ((im.id >> 28) as u32 & 0x0fff_ffff),
                 0xb000_0000
                     | ((im.id >> 56) as u32)
                     | (u32::from(pad == VIDEO_PAD) << 8)
-                    | (im.grid.nx << 9),
-                IDENT | im.grid.ny,
+                    | (nx << 9),
+                IDENT | ny,
             ];
             if n < key.len() {
                 cells.fill(SHORT_IMAGE);
@@ -104,7 +141,7 @@ impl<'a> Plan<'a> {
             // Stored and incoming markers must differ for grids too short
             // to hold a full key. Text prefixes keep the plain equality loop.
             for im in self.images {
-                if im.at < n && im.grid.tokens() < 4 {
+                if im.at < n && im.tokens() < 4 {
                     seq[im.at] = SHORT_IMAGE + 1;
                 }
             }
@@ -114,7 +151,7 @@ impl<'a> Plan<'a> {
     pub(super) fn is_image(&self, cell: usize) -> bool {
         self.images
             .iter()
-            .any(|im| (im.at..im.at + im.grid.tokens() as usize).contains(&cell))
+            .any(|im| (im.at..im.at + im.tokens()).contains(&cell))
     }
 
     /// Image rows of the chunk `[pos, pos + n)`: (first column, rows).
@@ -122,10 +159,7 @@ impl<'a> Plan<'a> {
         self.images
             .iter()
             .filter_map(|im| {
-                let (a, b) = (
-                    im.at.max(pos),
-                    (im.at + im.grid.tokens() as usize).min(pos + n),
-                );
+                let (a, b) = (im.at.max(pos), (im.at + im.tokens()).min(pos + n));
                 (a < b).then(|| (a - pos, &im.rows[(a - im.at) * 2048..(b - im.at) * 2048]))
             })
             .collect()
@@ -199,10 +233,20 @@ impl<'a> Plan<'a> {
             l.pos
                 .extend((0..(im.at - cell) as u32).map(|i| [l.next + i; 3]));
             l.next += (im.at - cell) as u32;
-            let n = im.grid.tokens();
-            l.pos.extend((0..n).map(|i| im.grid.pos(l.next, i)));
-            l.next += im.grid.advance();
-            cell = im.at + n as usize;
+            let n = im.tokens();
+            match im.canvas {
+                // absolute positions, precomputed by the caller with pos_0 = l.next
+                Some(c) => {
+                    assert_eq!(c.pos.len(), n, "canvas positions cover the cells");
+                    l.pos.extend_from_slice(c.pos);
+                    l.next += c.advance;
+                }
+                None => {
+                    l.pos.extend((0..n as u32).map(|i| im.grid.pos(l.next, i)));
+                    l.next += im.grid.advance();
+                }
+            }
+            cell = im.at + n;
         }
         l.pos
             .extend((0..(np - cell) as u32).map(|i| [l.next + i; 3]));
@@ -226,12 +270,14 @@ mod tests {
             grid: g,
             id: 7,
             rows: &rows,
+            canvas: None,
         }];
         let b = [ImageCells {
             at: 3,
             grid: g,
             id: 8,
             rows: &rows,
+            canvas: None,
         }];
         let (pa, pb) = (Plan::new(&prompt, &a), Plan::new(&prompt, &b));
         // identity: text as it is, image cells by image
@@ -263,6 +309,54 @@ mod tests {
         assert!(Plan::new(&prompt, &[]).rows_in(0, 17).is_empty());
     }
 
+    /// A MiniCPM-V 4.7 canvas: absolute positions verbatim, `advance` text positions
+    /// after the chunk, and the tile grid in the identity key.
+    #[test]
+    fn canvas_image() {
+        let rows = vec![0f32; 5 * 2048];
+        // text at 0..2, the canvas at 2..7: pos_0 = 2, base = 1, then advance 3
+        let pos: Vec<[u32; 3]> = vec![[2, 1, 1], [2, 2, 1], [2, 1, 2], [3; 3], [4; 3]];
+        let mut prompt = vec![1, 2];
+        prompt.extend([IMAGE_PAD; 5]);
+        prompt.extend([3]);
+        let mk = |grid_y| {
+            [ImageCells {
+                at: 2,
+                grid: Grid { nx: 5, ny: 1 },
+                id: 7,
+                rows: &rows,
+                canvas: Some(Canvas {
+                    cells: 5,
+                    pos: &pos,
+                    advance: 3,
+                    grid_x: 2,
+                    grid_y,
+                }),
+            }]
+        };
+        let a = mk(2);
+        let plan = Plan::new(&prompt, &a);
+        // positions: the canvas cells take theirs verbatim; text resumes at 2 + 3
+        let mut l = Layout::default();
+        l.text(&[1, 2]);
+        l.pos.extend_from_slice(&pos);
+        l.next = 5;
+        l.text(&[3]);
+        assert_eq!(plan.positions(prompt.len()), (l.pos, l.next));
+        // identity: same id, different tile grids → different keys
+        let b = mk(3);
+        let other = Plan::new(&prompt, &b);
+        assert_ne!(plan.ident(&prompt), other.ident(&prompt));
+        let same = |o: &[u32]| super::super::common(plan.ident(&prompt), o);
+        // the grids differ in the last identity word: a partial key must not be shared,
+        // the divergence resumes before the image
+        assert_eq!(same(other.ident(&prompt)), 2);
+        // chunk plumbing sees all five cells
+        let r = plan.rows_in(4, 6);
+        assert_eq!((r.len(), r[0].0, r[0].1.len()), (1, 0, 3 * 2048));
+        assert!(plan.is_image(6) && !plan.is_image(7));
+    }
+
     #[test]
     fn short_image_stops_reuse_even_with_a_shared_suffix() {
         let prompt = [1, IMAGE_PAD, 2, 3];
@@ -271,6 +365,7 @@ mod tests {
             grid: Grid { nx: 1, ny: 1 },
             id: 8,
             rows: &[0.; 2048],
+            canvas: None,
         }];
         let plan = Plan::new(&prompt, &im);
         let seq = plan.ident(&prompt);
@@ -293,6 +388,7 @@ mod tests {
             grid: g,
             id: 7,
             rows: &rows,
+            canvas: None,
         }];
         let plan = Plan::new(&prompt, &im);
         let kept = |pos: usize, spec: bool, ready: bool| {
@@ -346,6 +442,7 @@ mod tests {
                     grid: g,
                     id: ids[k],
                     rows: &rows,
+                    canvas: None,
                 })
                 .collect()
         };

@@ -8,7 +8,7 @@
 //! [`crate::vit47::Vit47::encode`] (the GPU tower).
 
 use gguf::Model;
-use vision::minicpmv::{canvas_pos, canvas_rows, Config47, SlicePlan};
+use vision::minicpmv::{Config47, SlicePlan, canvas_pos, canvas_rows};
 
 /// The four learned separator rows `v.tok_embd_sep` (`[4][2048]`, row-major):
 /// row 0 = `</image>`, 1 = `<slice>`, 2 = `</slice>`, 3 = `\n`.
@@ -104,7 +104,7 @@ pub fn content_id(w: usize, h: usize, px: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vision::minicpmv::{slice_plan, Size};
+    use vision::minicpmv::{Size, slice_plan};
 
     fn cfg() -> Config47 {
         Config47 {
@@ -127,9 +127,7 @@ mod tests {
 
     fn sep() -> Sep {
         Sep {
-            rows: (0..4)
-                .map(|r| vec![100.0 + r as f32; 2048])
-                .collect(),
+            rows: (0..4).map(|r| vec![100.0 + r as f32; 2048]).collect(),
         }
     }
 
@@ -138,9 +136,7 @@ mod tests {
         let c = cfg();
         let plan = slice_plan(&c, Size { w: 1000, h: 800 });
         // 5 tiles of 63 cells (overview + 2×2 slices), tagged by tile index
-        let tiles: Vec<Vec<f32>> = (0..5)
-            .map(|k| vec![k as f32 + 1.0; 63 * 2048])
-            .collect();
+        let tiles: Vec<Vec<f32>> = (0..5).map(|k| vec![k as f32 + 1.0; 63 * 2048]).collect();
         let id = content_id(1000, 800, &[7u8; 32]);
         let cv = assemble(&c, &plan, &tiles, &sep(), 10, id);
         // 315 content cells + 10 suffix rows
@@ -167,7 +163,14 @@ mod tests {
         let c = cfg();
         let plan = slice_plan(&c, Size { w: 448, h: 448 });
         let tiles = vec![vec![2.0f32; 64 * 2048]];
-        let cv = assemble(&c, &plan, &tiles, &sep(), 100, content_id(448, 448, &[1; 3]));
+        let cv = assemble(
+            &c,
+            &plan,
+            &tiles,
+            &sep(),
+            100,
+            content_id(448, 448, &[1; 3]),
+        );
         assert_eq!(cv.n_tokens, 65); // 8×8 cells + the </image> row
         assert_eq!(cv.n_pos, 2);
         assert_eq!(cv.grid, (0, 0));
