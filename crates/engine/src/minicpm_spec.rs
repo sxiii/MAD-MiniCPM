@@ -125,6 +125,12 @@ impl<'g, 'm> MiniCpmSpec<'g, 'm> {
         let mut confirmed = 0usize;
         for i in 0..WIN_COLS as usize {
             taken.push(samples[i]);
+            // the last column verifies no draft — its sample is the bonus token after p3, so it
+            // always joins the sequence (toks[i + 1] would be out of bounds there)
+            if i + 1 == WIN_COLS as usize {
+                confirmed = i + 1;
+                break;
+            }
             if samples[i] != toks[i + 1] || self.eog.contains(&samples[i]) {
                 if samples[i] == toks[i + 1] {
                     confirmed = i + 1;
