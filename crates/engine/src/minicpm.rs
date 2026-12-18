@@ -334,9 +334,10 @@ pub struct MiniCpmDecoder<'g, 'm> {
     /// Sequence slots of a batched window ([`MiniCpmDecoder::wbatch`]); 1 = the single-sequence
     /// decoder the prefix cache and the spec loop use.
     seq_cap: u32,
-    /// Recorded batched windows, indexed by the slot count (1..=[`WIN_COLS`]; each slot runs one
-    /// column, so the total column count is the slot count).
-    cmd_wbatch: [Option<Commands<'g>>; WIN_COLS as usize],
+    /// Recorded batched windows, keyed by their slot list: a round's slots are the active
+    /// sequences' slots, which shrink as sequences retire, so the pattern is part of the
+    /// recording (at most 2^[`WIN_COLS`] patterns, recorded lazily).
+    cmd_wbatch: Vec<(Vec<usize>, Commands<'g>)>,
     /// Recorded per-slot commit-only passes of [`MiniCpmDecoder::flush_batch`], indexed by the
     /// slot count (lazy).
     cmd_bflush: [Option<Commands<'g>>; WIN_COLS as usize],
@@ -624,7 +625,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             awaiting: 0,
             stores,
             seq_cap,
-            cmd_wbatch: Default::default(),
+            cmd_wbatch: Vec::new(),
             cmd_bflush: Default::default(),
             wres,
             wxn,
@@ -1317,13 +1318,13 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             b[o + 4 * i..o + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
         }
         for c in 0..cols {
-            let o = (WSTEP_PARAMS + c as u64 * WSTEP_PARAMS_STRIDE) as usize;
+            let o = (wstep_params(self.seq_cap as u64) + c as u64 * WSTEP_PARAMS_STRIDE) as usize;
             b[o..o + prm.as_bytes().len()].copy_from_slice(prm.as_bytes());
         }
         self.gpu.run(self.cmd_win[cols - 1].as_ref().unwrap())?;
         let outs = (0..cols)
             .map(|c| {
-                let o = (WSTEP_OUT + c as u64 * WSTEP_OUT_STRIDE) as usize;
+                let o = (wstep_out(self.seq_cap as u64) + c as u64 * WSTEP_OUT_STRIDE) as usize;
                 SampleOut::from_bytes(&b[o..o + SampleOut::BYTES as usize])
             })
             .collect();
@@ -1415,8 +1416,10 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         Self::n_attn() as u64 * self.ctx as u64 * Self::KV_CELL
     }
 
-    /// One batched round: each of the 1..=[`seq_cap`] sequences decodes its token at its position
-    /// in ONE forward — the slot's single column — and samples with its own parameters. The dense
+    /// One batched round: `seqs[i]` decodes its token at its position on slot `slots[i]` in ONE
+    /// forward — the slot's single column — and samples with its own parameters. The slots are
+    /// the active sequences' (any distinct subset, shrinking as sequences retire); a batch that
+    /// migrates its prompts out of slot 0 keeps slot 0 free as the prompt scratch. The dense
     /// projections, the MoE and the head read the weights once for the whole round, which is the
     /// batching win (research/01 §18); every slot's column is bit-identical to what its own
     /// single-sequence step would produce (the kernels are column-relative, item 9a).
@@ -1425,12 +1428,17 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
     /// inputs in the slot's stores and the next round commits them (`WBatchStep::commit`). The
     /// single-sequence path must be idle at a committed boundary ([`MiniCpmDecoder::flush`] first
     /// if a spec window is open) — the two share the window scratch and slot 0's stores.
-    pub fn wbatch(&mut self, seqs: &[WBatchStep<'_>]) -> Result<Vec<SampleOut>> {
+    pub fn wbatch(&mut self, slots: &[usize], seqs: &[WBatchStep<'_>]) -> Result<Vec<SampleOut>> {
         let k = seqs.len();
         assert!(
-            (1..=self.seq_cap as usize).contains(&k),
+            (1..=self.seq_cap as usize).contains(&k) && slots.len() == k,
             "batch of {k} of {} slots",
             self.seq_cap
+        );
+        assert!(
+            slots.iter().all(|&s| s < self.seq_cap as usize)
+                && slots.windows(2).all(|w| w[0] != w[1]),
+            "distinct slots within the seq_cap"
         );
         assert!(
             self.commit == 0 && self.awaiting == 0,
@@ -1440,16 +1448,21 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             assert!((s.pos as usize) < (self.ctx as usize), "position beyond the context");
             assert!(s.commit <= WIN_COLS, "commit {} beyond the window", s.commit);
         }
-        if self.cmd_wbatch[k - 1].is_none() {
-            let slots: Vec<WSlot> = (0..k)
-                .map(|i| WSlot { c0: i as u32, cols: 1, slot: i })
+        // the recording is keyed by the slot list: the round's columns are the active sequences',
+        // back to back (column i runs on slots[i]), and a retiring sequence just leaves the list
+        if !self.cmd_wbatch.iter().any(|(pat, _)| pat == slots) {
+            let ws: Vec<WSlot> = slots
+                .iter()
+                .enumerate()
+                .map(|(i, &slot)| WSlot { c0: i as u32, cols: 1, slot })
                 .collect();
             let mut r = self.gpu.record(self.timed)?;
-            self.record_wbatch_into(&mut r, &slots)?;
-            self.cmd_wbatch[k - 1] = Some(r.finish()?);
+            self.record_wbatch_into(&mut r, &ws)?;
+            self.cmd_wbatch.push((slots.to_vec(), r.finish()?));
         }
         // host side: per slot the position, the commit count and the token, the embedding rows and
-        // the column's sampling params (the columns are the slots, back to back)
+        // the column's sampling params (params and outputs are indexed by the column, the slot
+        // headers by the slot)
         let mut emb = Vec::with_capacity(k * 2048);
         for s in seqs {
             emb.extend(quant::dequantize_rows(&self.model, &self.embd, s.tok as u64, 1));
@@ -1458,7 +1471,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         // SAFETY: the GPU is idle between runs.
         let b = unsafe { self.step.bytes_mut() };
         for (i, s) in seqs.iter().enumerate() {
-            let o = (i as u64 * WSTEP_SLOT) as usize;
+            let o = (slots[i] as u64 * WSTEP_SLOT) as usize;
             b[o..o + 4].copy_from_slice(&s.pos.to_le_bytes());
             let c = o + WSTEP_COMMIT as usize;
             b[c..c + 4].copy_from_slice(&s.commit.to_le_bytes());
@@ -1471,7 +1484,8 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             let p = (wstep_params(cap) + i as u64 * WSTEP_PARAMS_STRIDE) as usize;
             b[p..p + s.prm.as_bytes().len()].copy_from_slice(s.prm.as_bytes());
         }
-        self.gpu.run(self.cmd_wbatch[k - 1].as_ref().unwrap())?;
+        let (_, cmd) = self.cmd_wbatch.iter().find(|(pat, _)| pat == slots).unwrap();
+        self.gpu.run(cmd)?;
         let outs = (0..k)
             .map(|i| {
                 let o = (wstep_out(cap) + i as u64 * WSTEP_OUT_STRIDE) as usize;
@@ -1554,6 +1568,51 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
     /// The number of sequence slots ([`MiniCpmDecoder::new`]'s `seq_cap`).
     pub fn seq_cap(&self) -> u32 {
         self.seq_cap
+    }
+
+    /// Zeroes slot `slot`'s GDN states (a fresh sequence in that slot). The KV cells need no
+    /// zeroing: the prompt that follows writes every cell `0..cell` before anything reads them,
+    /// and cells beyond are never read.
+    pub fn zero_slot(&self, slot: u32) -> Result<()> {
+        assert!((slot as u32) < self.seq_cap, "slot {slot} beyond the seq_cap");
+        let n = Self::gdn_slot_bytes();
+        let off = self.states + slot as u64 * n - self.base();
+        let buf = &self.arena.buffer;
+        self.gpu.once(|r| r.fill(buf, off, n, 0))
+    }
+
+    /// Copies slot `src`'s GDN states and KV cells `0..cells` into slot `dst` — the prompt
+    /// migration of a batched window (research/01 §18 stage 9b): the prompts run on slot 0's
+    /// state one sequence at a time, and each finished prompt moves to its slot before the
+    /// interleaved [`MiniCpmDecoder::wbatch`] rounds start. One recorded pass per migration.
+    pub fn copy_slot(&self, src: u32, dst: u32, cells: u32) -> Result<()> {
+        assert!(
+            (src as u32) < self.seq_cap && (dst as u32) < self.seq_cap && src != dst,
+            "copy_slot {src} -> {dst} beyond the seq_cap"
+        );
+        assert!(cells as u64 <= self.ctx as u64, "copy of {cells} cells beyond the context");
+        let gdn = Self::gdn_slot_bytes();
+        let kv_layer = self.ctx as u64 * Self::KV_CELL;
+        let (src, dst, buf) = (
+            self.states + src as u64 * gdn,
+            self.states + dst as u64 * gdn,
+            &self.arena.buffer,
+        );
+        let kv_src = self.kv + src as u64 * Self::n_attn() as u64 * kv_layer;
+        let kv_dst = self.kv + dst as u64 * Self::n_attn() as u64 * kv_layer;
+        let bytes = (cells as u64) * Self::KV_CELL;
+        self.gpu.once(|r| {
+            r.copy(buf, src - buf.addr, buf, dst - buf.addr, gdn);
+            for a in 0..Self::n_attn() {
+                r.copy(
+                    buf,
+                    kv_src + a as u64 * kv_layer - buf.addr,
+                    buf,
+                    kv_dst + a as u64 * kv_layer - buf.addr,
+                    bytes,
+                );
+            }
+        })
     }
 
     // ---- prefix cache (phase 8, item 8): snapshot and restore of the committed state ----

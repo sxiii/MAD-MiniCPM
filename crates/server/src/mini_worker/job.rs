@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// The tokens the penalties see, newest last, into `params` (any order the kernel accepts).
-fn set_hist(params: &mut SampleParams, hist: &[u32]) {
+pub(super) fn set_hist(params: &mut SampleParams, hist: &[u32]) {
     let k = hist.len().min(params.n_hist as usize);
     params.n_hist = k as u32;
     params.hist = [0; MAX_HIST];
@@ -20,7 +20,7 @@ fn set_hist(params: &mut SampleParams, hist: &[u32]) {
 }
 
 /// Streams `toks` to the sink under the think budget; `false` = the generation must stop.
-fn deliver(
+pub(super) fn deliver(
     sink: &mut Box<dyn Sink>,
     track: &mut Option<Track>,
     think: &mut Vec<u32>,
@@ -338,3 +338,4 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
     shop.load_s = 0.0;
     Ok(())
 }
+

@@ -90,6 +90,44 @@ impl<'g, 'm> Driver<'g, 'm> {
         }
     }
 
+    // ---- batched windows (phase 8, item 9): the batch path never touches the drafter ----
+
+    /// One batched decode round: `seqs[i]` decodes on slot `slots[i]` in one forward.
+    pub(super) fn wbatch(
+        &mut self,
+        slots: &[usize],
+        seqs: &[engine::minicpm::WBatchStep<'_>],
+    ) -> gpu::Result<Vec<SampleOut>> {
+        match self {
+            Driver::Spec(s) => s.dec.wbatch(slots, seqs),
+            Driver::Plain(d) => d.wbatch(slots, seqs),
+        }
+    }
+
+    /// Zeroes a slot's GDN states (a fresh sequence in that slot).
+    pub(super) fn zero_slot(&self, slot: u32) -> gpu::Result<()> {
+        match self {
+            Driver::Spec(s) => s.dec.zero_slot(slot),
+            Driver::Plain(d) => d.zero_slot(slot),
+        }
+    }
+
+    /// Copies a slot's GDN states and KV cells into another slot (the prompt migration).
+    pub(super) fn copy_slot(&self, src: u32, dst: u32, cells: u32) -> gpu::Result<()> {
+        match self {
+            Driver::Spec(s) => s.dec.copy_slot(src, dst, cells),
+            Driver::Plain(d) => d.copy_slot(src, dst, cells),
+        }
+    }
+
+    /// The number of sequence slots.
+    pub(super) fn seq_cap(&self) -> u32 {
+        match self {
+            Driver::Spec(s) => s.dec.seq_cap(),
+            Driver::Plain(d) => d.seq_cap(),
+        }
+    }
+
     /// Records the GDN state download into the host staging buffer `dst` (the slot-A snapshot;
     /// the KV comes with the slot B).
     pub(super) fn save_gdn_rec(&self, r: &mut gpu::Recorder<'_>, dst: &gpu::Buffer) {

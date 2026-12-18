@@ -11,7 +11,7 @@
 # The four modes map to the four performance levers:
 #   text/canvas   -> speculation window width, adaptive draft depth (decode tok/s + acceptance)
 #   multiturn     -> prefix caching / parking (cache_n must rise past 0)
-#   concurrent    -> batching (--seqs); aggregate tok/s
+#   concurrent    -> batching (--batch N); aggregate tok/s
 set -u
 cd "$(dirname "$0")/.."
 
@@ -24,6 +24,8 @@ MODES=${MODES:-text,canvas}
 SEEDS=${SEEDS:-5}
 N=${N:-256}
 TEMP=${TEMP:-0.0}
+# extra server args, e.g. SRV_ARGS="--batch 4" for the batching benchmark (item 9)
+SRV_ARGS=${SRV_ARGS:-}
 URL=${BENCH_SERVER:-http://127.0.0.1:$PORT}
 OUT=$REPO/bench/results/minicpm-$(date +%Y%m%d-%H%M%S).jsonl
 mkdir -p "$REPO/bench/results"
@@ -44,7 +46,7 @@ if [[ -z ${BENCH_SERVER:-} ]]; then
     echo "starting the MiniCPM server on port $PORT (modes: $MODES) …"
     cargo build --release -p server || exit 1
     "$REPO/target/release/amd-engine-server" --model "$MODEL" --mmproj "$MMPROJ" --drafter "$DRAFTER" \
-        --ctx 4096 --port "$PORT" --no-hud --preload >"$OUT.log" 2>&1 &
+        --ctx 4096 --port "$PORT" --no-hud --preload $SRV_ARGS >"$OUT.log" 2>&1 &
     SRV=$!
     trap 'kill $SRV 2>/dev/null; wait $SRV 2>/dev/null' EXIT
     for i in $(seq 1 900); do

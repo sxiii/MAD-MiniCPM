@@ -94,6 +94,17 @@ pub fn serve(path: PathBuf, a: &[String]) {
     let has_drafter = drafter.is_some();
     // the image inputs: the mmproj names the canvas tower (research/01 §13)
     let images = crate::mmproj::plan(a, ctx).unwrap_or_else(|e| crate::die(e));
+    // the batch cap (item 9): sequence slots of one interleaved forward; 1 = the serialized worker
+    let batch = match arg("--batch") {
+        Some(v) => v.parse::<u32>().unwrap_or_else(|e| crate::die(format!("--batch: {e}"))),
+        None => 1,
+    };
+    if batch == 0 || batch > engine::minicpm::WIN_COLS {
+        crate::die(format!(
+            "--batch {batch}: 1 to {} on the MiniCPM engine",
+            engine::minicpm::WIN_COLS
+        ));
+    }
     let mut opt = MiniOptions {
         ctx,
         reserve: 1 << 30,
@@ -102,6 +113,7 @@ pub fn serve(path: PathBuf, a: &[String]) {
         preload: flag("--preload"),
         vision: images.options,
         drafter,
+        batch,
         hud: None,
     };
     // The control center, as on the Qwen4 route: a terminal screen, `x` ends the server.

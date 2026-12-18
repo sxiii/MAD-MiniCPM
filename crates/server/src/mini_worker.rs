@@ -6,6 +6,7 @@
 mod driver;
 mod job;
 mod cache;
+mod batch;
 
 use cache::PrefixCache;
 use driver::Driver;
@@ -36,6 +37,11 @@ pub struct MiniOptions {
     pub vision: Option<VisionOptions>,
     /// The DSpark drafter GGUF; `None` = no speculation (one step per token).
     pub drafter: Option<PathBuf>,
+    /// Sequence slots of a batched generation (item 9): requests that arrive together decode in
+    /// one interleaved forward per round. 1 = the serialized single-request worker; at most
+    /// [`engine::minicpm::WIN_COLS`]. Slot 0 is the prompt scratch, so a cap of N batches at
+    /// most N - 1 sequences at once.
+    pub batch: u32,
     /// The control center's shared state; `None` = no HUD.
     pub hud: Option<Arc<std::sync::Mutex<crate::hud::HudState>>>,
 }
@@ -110,7 +116,7 @@ fn serve(
         cfg.rms_eps,
         cfg.rope_freq_base as f32,
         false,
-        1,
+        opt.batch,
     )
     .map_err(crate::engine_worker::failure)?;
     // the drafter borrows its model and weights, so they outlive the driver
@@ -191,14 +197,21 @@ fn serve(
     result
 }
 
-/// The one-sequence job loop: `next` first, then the channel until an unload, an idle timeout or
-/// a closed channel. An unload stays in `next` — [`crate::engine_worker::run_loop`] acknowledges it
-/// after the teardown.
+/// The job loop: `next` first, then the channel until an unload, an idle timeout or a closed
+/// channel. While a batch cap is set ([`MiniOptions::batch`]), the queue is drained without
+/// blocking and the jobs that arrived together are generated together ([`job::gen_batch`]); at
+/// cap 1 (or with an image in the batch) the loop is the one-sequence [`job::gen_one`]. An
+/// unload stays in `next` — [`crate::engine_worker::run_loop`] acknowledges it after the
+/// teardown.
 fn serve_jobs(
     shop: &mut Shop<'_, '_>,
     rx: &Receiver<Command>,
     next: &mut Option<Command>,
 ) -> Result<(), Failure> {
+    // the batch drain: what is already in the queue joins this round's generation. The cap is
+    // one slot under the decoder's: slot 0 is the prompt scratch, so at most seq_cap - 1
+    // sequences decode together (at cap 1 nothing drains — the serialized worker).
+    let cap = (shop.driver.seq_cap() as usize).saturating_sub(1);
     loop {
         if next.is_none() {
             *next = match shop.idle {
@@ -223,7 +236,40 @@ fn serve_jobs(
             job.sink.finish(Ok(GenStats::default()));
             continue;
         }
-        job::gen_one(shop, job)?;
+        // the batch drain: what is already in the queue joins this round's generation
+        let mut jobs = vec![job];
+        let mut unload: Option<Command> = None;
+        while jobs.len() < cap {
+            match rx.try_recv() {
+                Ok(Command::Gen(j)) => {
+                    if j.cancel.load(Ordering::Relaxed) {
+                        j.sink.finish(Ok(GenStats::default()));
+                    } else {
+                        jobs.push(j);
+                    }
+                }
+                Ok(cmd) => {
+                    unload = Some(cmd);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let i = 0;
+        while i < jobs.len() {
+            let batchable = jobs.len() - i > 1
+                && jobs[i..].iter().all(|j| j.req.images.is_empty());
+            if batchable {
+                batch::gen_batch(shop, jobs.split_off(i))?;
+                break;
+            }
+            let j = jobs.remove(i);
+            job::gen_one(shop, j)?;
+        }
+        if let Some(u) = unload {
+            *next = Some(u);
+            return Ok(());
+        }
     }
 }
 
