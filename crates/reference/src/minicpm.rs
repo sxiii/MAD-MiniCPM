@@ -8,7 +8,10 @@
 //! qwen35moe `build_moe_ffn` the qwen4exp reference already implements (those modules were
 //! parity-checked against llama.cpp; qwen35moe shares the same base).
 //!
-//! Text-only for now (vision/mrope sections beyond equal t=y=x come later). Processes one
+//! Rows and positions (phase 6): `step_row` feeds an external 2048-float embedding row (an image
+//! canvas cell's tower output) at an explicit `(t, y, x)` M-RoPE position; the full-attention
+//! layers rotate by the per-cell position from [`MiniState::pos`]. Text tokens go through `step`
+//! as before (position = index three times, row = the embedding lookup). Processes one
 //! token at a time; a prompt is just a loop of steps.
 
 use super::*;
@@ -96,12 +99,52 @@ impl<'a> MiniRef<'a> {
         trace: &mut Vec<[f32; 4 * D]>,
     ) -> Vec<f32> {
         let pos0 = state.toks.len();
-        state.toks.push(token);
-        state.pos.push([pos0 as u32; 3]);
+        self.step_inner(state, token, None, [pos0 as u32; 3], trace)
+    }
 
-        // token embedding: dequant the single row
-        let mut h = self.w.token_embd.dequant_rows(&self.w.model, token as u64, 1);
-        h.resize(D, 0.0); // dequant_rows returns rows×cols; one row of 2048
+    /// One cell whose embedding row comes from outside (phase 6): an image canvas cell feeds the
+    /// tower's row instead of the lookup, at the explicit M-RoPE position `pos3`. The token id is
+    /// not consumed (the row is authoritative); `state.toks` grows by one so the caches count
+    /// cells. Otherwise exactly [`MiniRef::step`].
+    pub fn step_row(&self, state: &mut MiniState, row: &[f32], pos3: [u32; 3]) -> Vec<f32> {
+        self.step_inner(state, 0, Some(row), pos3, &mut Vec::new())
+    }
+
+    /// [`MiniRef::step_row`] recording the per-layer intermediates.
+    pub fn step_row_trace(
+        &self,
+        state: &mut MiniState,
+        row: &[f32],
+        pos3: [u32; 3],
+        trace: &mut Vec<[f32; 4 * D]>,
+    ) -> Vec<f32> {
+        self.step_inner(state, 0, Some(row), pos3, trace)
+    }
+
+    fn step_inner(
+        &self,
+        state: &mut MiniState,
+        token: u32,
+        row: Option<&[f32]>,
+        pos3: [u32; 3],
+        trace: &mut Vec<[f32; 4 * D]>,
+    ) -> Vec<f32> {
+        let pos0 = state.toks.len();
+        state.toks.push(token);
+        state.pos.push(pos3);
+
+        // token embedding: the external row (image cell) or the dequantized lookup
+        let mut h = match row {
+            Some(r) => {
+                assert_eq!(r.len(), D, "embedding row is {D} floats");
+                r.to_vec()
+            }
+            None => {
+                let mut h = self.w.token_embd.dequant_rows(&self.w.model, token as u64, 1);
+                h.resize(D, 0.0); // dequant_rows returns rows×cols; one row of 2048
+                h
+            }
+        };
 
         for (il, l) in self.w.layers.iter().enumerate() {
             // 1. pre-attention norm -> mixer
@@ -109,7 +152,13 @@ impl<'a> MiniRef<'a> {
             let y = match &l.mixer {
                 MiniMixer::Gdn(g) => self.gdn(state.gdn[il].as_mut().unwrap(), g, x.clone()),
                 MiniMixer::Attn(a) => {
-                    self.attn(state.attn[il].as_mut().unwrap(), a, x.clone(), pos0)
+                    let t_n = h.len() / D;
+                    self.attn(
+                        state.attn[il].as_mut().unwrap(),
+                        a,
+                        x.clone(),
+                        &state.pos[pos0..pos0 + t_n],
+                    )
                 }
             };
             // 2. plain residual
@@ -259,7 +308,8 @@ impl<'a> MiniRef<'a> {
 
     /// Full attention (every 4th layer), mirroring `build_layer_attn`: fused q|gate,
     /// q/k norms, partial mrope, causal attention, sigmoid gate, wo. No indexer.
-    fn attn(&self, cache: &mut MiniAttnCache, a: &model::minicpm::MiniAttn, x: Vec<f32>, pos0: usize) -> Vec<f32> {
+    /// `pos` carries this step's cells' `(t, y, x)` M-RoPE positions.
+    fn attn(&self, cache: &mut MiniAttnCache, a: &model::minicpm::MiniAttn, x: Vec<f32>, pos: &[[u32; 3]]) -> Vec<f32> {
         let c = &self.w.cfg;
         let eps = self.eps();
         let (nh, nkv, hd) = (c.n_head, c.n_head_kv, c.head_dim);
@@ -295,9 +345,9 @@ impl<'a> MiniRef<'a> {
         }
         let v = self.mm(&a.v, &x); // T × 512
 
-        // partial mrope (text: t = y = x)
+        // partial mrope: each cell rotates by its (t, y, x) from the position table
         for t in 0..t_n {
-            let rc = mrope_cache([ (pos0 + t) as u32; 3 ], c.rope_dims, base);
+            let rc = mrope_cache(pos[t], c.rope_dims, base);
             for h in 0..nh {
                 rope_apply(&mut q[t * nh * hd + h * hd..t * nh * hd + (h + 1) * hd], &rc);
             }

@@ -82,3 +82,24 @@ fn greedy_generation() {
     assert!(!generated.is_empty(), "no tokens generated");
     assert!(generated.iter().all(|&t| (t as usize) < w.cfg.vocab));
 }
+#[test]
+fn row_identity() {
+    // phase 6 oracle: `step_row` with the dequantized embedding row and the identity position
+    // (cell, cell, cell) must be bit for bit `step` — the external-row path shares all the math
+    let Some((w, tok)) = setup() else {
+        eprintln!("skip: MiniCPM GGUF not found");
+        return;
+    };
+    let ids = tok.encode("The capital", false);
+    let r = MiniRef::new(&w);
+    let mut st_a = MiniState::new(&w);
+    let mut st_b = MiniState::new(&w);
+    for (i, &id) in ids.iter().enumerate() {
+        let la = r.step(&mut st_a, id);
+        let row = w.token_embd.dequant_rows(&w.model, id as u64, 1);
+        let lb = r.step_row(&mut st_b, &row, [i as u32; 3]);
+        assert_eq!(la, lb, "step_row differs from step at token {i}");
+    }
+    assert_eq!(st_b.n_past(), st_a.n_past());
+    assert_eq!(st_b.pos, st_a.pos);
+}

@@ -571,9 +571,17 @@ and embedding rows. The good news from the code:
    table). `MiniCpmSpec::prompt_cells(cell0, rows, pos3, next, prm)` sets the
    table, then one `step_row` per cell with the taps injected into the drafter
    cache one at a time, exactly like `prompt_step`.
-3. [ ] **Oracle**: `reference::minicpm` accepts rows/positions per cell (its
+3. [x] **Oracle**: `reference::minicpm` accepts rows/positions per cell (its
    cache injection already exists for taps), so GPU decode can be checked
-   against fp32 with the canvas in the prompt.
+   against fp32 with the canvas in the prompt. Done 2026-12-18: `step` /
+   `step_trace` refactored onto a private `step_inner(state, token, row,
+   pos3, trace)`; new `step_row` / `step_row_trace` feed an external
+   2048-float row at an explicit `(t, y, x)`. `MiniState::pos` (already there,
+   was pushed as text identity and ignored) now drives the full-attention
+   rope: `attn` rotates each cell by `mrope_cache(pos[t])` — the same
+   interleaved `m % 3` sections the GPU `rope_table3` uses (research/00 §6.2).
+   CPU gates green: new `row_identity` smoke test (external row + identity
+   position is bit for bit `step`), golden `minicpm_parity` unchanged.
 4. [ ] **Integration test**: rewrite `minicpmv_vit_llm` on this engine —
    224² image → SoViT tower (GPU or reference) → `assemble` → prompt with
    `VISION_START`/cells/`VISION_END` → stable decode; positions per
