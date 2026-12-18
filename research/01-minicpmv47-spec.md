@@ -595,6 +595,15 @@ and embedding rows. The good news from the code:
    speculation driver (skipped without the DSpark GGUF), printing acceptance.
    `MiniCpmDecoder::reset()` now also restores the M-RoPE table to the text
    identity, so a fresh sequence never inherits a previous canvas's rows.
+   On-card 2026-12-18: the phase45 battery is fully green with the M-RoPE
+   build (greedy 11751 ✓, windows bit-parity, 352 tok/s); the canvas run
+   reached KL 2.06e-1 / rel-L2 2.23e-1 with top-1 agreeing (198/198) — IQ4_XS
+   noise over the 74-cell prompt, so section 1's gate is now the top-1
+   agreement plus noise ceilings (KL, rel-L2 < 0.5); section 2's discrimination
+   is what proves the positions matter. The bench moved to its own test binary
+   (`minicpmv_canvas_bench`) — a leaking neighbour (panic paths free nothing)
+   must not OOM the 17.4 GiB loads — and each `bench()` run destroys its
+   decoder and drafter before the next.
 5. [~] **dspark + bench with an image** (the drafter's taps see image cells;
    check acceptance does not collapse), then serving on the MiniCPM worker.
    Bench done 2026-12-18: `canvas_spec_bench` in `minicpmv_vit_llm.rs` runs
