@@ -834,3 +834,46 @@ What the baseline confirms:
 
 The per-request JSONL (bench/results/, now git-ignored) is the raw record; this table is the
 durable one. Baseline commit: `b5eec74`.
+
+## 15. Prefix caching (phase 8, item 8) — design and the template trap
+
+**The state.** A MiniCPM text sequence is the GDN recurrent states (30 layers × 2.09 MiB, fixed
+size) plus the KV cells written so far (10 attention layers × 2048 B/cell, f16 `[2][256]` per
+plane) plus, in spec mode, the drafter's injected K/V (5 layers × 1024 B/cell). All live in the
+decoder/drafter arenas at fixed addresses, so a snapshot is a download and a restore an upload —
+`Recorder::copy` / `Gpu::download`, no kernel change. The M-RoPE table is the text identity for
+text-only sequences, so a text-only restore needs no position fixup.
+
+**The engine side** (`MiniCpmDecoder::save_gdn` / `save_kv` / `restore_state`,
+`DsparkDrafter::save_kv` / `restore_kv`): copy the committed state (asserting `commit == 0 &&
+awaiting == 0` — a fully committed boundary) into host vectors; restore copies back and resets the
+commit counters. The KV blobs are packed per layer at the boundary they were saved at, so a later
+boundary's blob serves an earlier restore (`packed >= len`).
+
+**The worker side** (`mini_worker/cache.rs`, one conversation at a time): two snapshot boundaries
+per text-only request — slot A after the whole prompt (GDN only; its KV cells ride in the slot-B
+blob, a superset), slot B after the generation (GDN + KV + drafter KV, flushed first). The pending
+slot A commits atomically with slot B, so a request that fails mid-generation leaves the previous
+cache intact. A new request plans against the common prefix `lcp` with the cached tokens and takes
+the largest boundary `b` with `b <= lcp` and `b < prompt.len()` (the last prompt token's step is
+the first generated sample, so at least one token must be fed); it restores, skips `b` rng draws
+and seeds the penalty history with `prompt[0..b]` (the cold run's streams, aligned), then feeds
+`prompt[b..]`. The shared part rewrites identical KV cells and re-injects the drafter's taps, so
+the run is bit-identical to a cold one. `cache_n = b`, `prompt_n = len - b`, `prefix_n = lcp`.
+
+**The template trap** (measured, `crates/reference/tests/minicpm_cache_probe.rs`). The GGUF chat
+template appends a generation tail (`` + `assistant\n` + `` + `\n\n` + `` + `\n\n`) after the
+last message. A growing **user-only** history is therefore *not* a token prefix: the next user
+turn is inserted where the tail was, and the common prefix stops 6 tokens short of the previous
+prompt (lcp 16 of 22, 31 of 37, …) — the cache could never hit. But the template renders an
+**assistant message** as exactly `tail + content`, so a client that feeds the reply back (the
+standard chat loop) makes the cached conversation — previous prompt + generated tokens — a token
+prefix of the next request: measured lcp = 26 = the whole cached conversation (prompt 22 + reply
+4), slot B fits, `cache_n` = 26 on turn 2 and grows with the conversation. Slot A (boundary =
+the previous prompt) still fits when the reply re-tokenises differently, so the hit is robust.
+`tools/bench-minicpm.py` multiturn now feeds the reply back accordingly.
+
+**Expected on-card:** multiturn `cache_n` > 0 from turn 2, ttft dropping to the restore cost
+(~90 MiB of GTT copies, a few ms) plus the new suffix's prefill; text/canvas/concurrent modes
+unchanged (cold — the first request of each prompt finds nothing, and a repeated prompt's
+boundary equals its length, which the resume rule refuses).

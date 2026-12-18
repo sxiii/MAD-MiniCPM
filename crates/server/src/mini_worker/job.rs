@@ -125,6 +125,26 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
     };
     // a fresh sequence: the M-RoPE table back to the text identity, the caches empty
     gpu_stop!(shop.driver.reset(), sink);
+    // the prefix cache (phase 8, item 8): a text-only request resumes from the last conversation's
+    // snapshot — the cells it already decoded are not fed again (research/01 §15)
+    let resume = if req.images.is_empty() {
+        shop.cache.plan(&req.prompt)
+    } else {
+        None
+    };
+    let cache_n = match resume.as_ref() {
+        Some(r) => {
+            let b = gpu_stop!(shop.cache.restore(&mut shop.driver, r), sink);
+            // the cold run drew one uniform per prompt step and seeded the penalty history with
+            // every prompt token; skip the same draws so both streams stay aligned
+            for _ in 0..b {
+                rng.uniform();
+            }
+            hist.extend_from_slice(&req.prompt[..b as usize]);
+            b
+        }
+        None => 0,
+    };
     crate::hud::update(&shop.hud, |s| {
         s.phase = crate::hud::Phase::Prefill;
         s.error = None;
@@ -135,10 +155,10 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
     });
     // the prompt, token by token; at an image's `at` the canvas cells go in as one chunk
     let t_prompt = Instant::now();
-    let mut cell = 0u32;
+    let mut cell = cache_n;
     let mut first: Option<u32> = None;
     let mut ii = 0usize;
-    let mut i = 0usize;
+    let mut i = cache_n as usize;
     while i < req.prompt.len() {
         if ii < req.images.len() && req.images[ii].at == i {
             let im = &req.images[ii];
@@ -192,6 +212,11 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
         i += 1;
     }
     let prompt_s = t_prompt.elapsed().as_secs_f64();
+    // the prompt boundary slot (text-only): the GDN states of the whole prompt, pending until the
+    // generation's slot commits the cache (a request that fails from here leaves the old cache)
+    if req.images.is_empty() {
+        gpu_stop!(shop.cache.save_a(&shop.driver, cell), sink);
+    }
     // the generation: the last prompt step's sample is the first generated token
     let mut track = req.think_budget.clone().map(Track::new);
     let mut think: Vec<u32> = Vec::new();
@@ -258,9 +283,27 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
     }
     let predicted_s = t_gen.elapsed().as_secs_f64();
     let total_s = t_req.elapsed().as_secs_f64();
+    // the generation boundary slot (text-only): commit the pending window columns, then snapshot
+    // the whole conversation. The token list is exactly what the engine consumed — `cell` of them:
+    // the prompt plus the generated tokens minus a last one that is only a window's pending
+    // anchor (a full round leaves its bonus token sampled but not yet committed)
+    if req.images.is_empty() {
+        gpu_stop!(shop.driver.flush(), sink);
+        let mut cached: Vec<u32> = Vec::with_capacity(cell as usize);
+        cached.extend_from_slice(&req.prompt);
+        cached.extend_from_slice(&generated);
+        if cached.len() > cell as usize {
+            cached.truncate(cell as usize);
+        }
+        if cached.len() == cell as usize {
+            gpu_stop!(shop.cache.save_b(&shop.driver, &cached, cell), sink);
+        }
+    }
     let (drafted, accepted) = shop.driver.draft_counts();
     let st = GenStats {
-        prompt_n: req.prompt.len(),
+        prompt_n: req.prompt.len() - cache_n as usize,
+        cache_n: cache_n as usize,
+        prefix_n: resume.as_ref().map_or(0, |r| r.lcp as usize),
         prompt_s,
         predicted_n: generated.len(),
         predicted_s,

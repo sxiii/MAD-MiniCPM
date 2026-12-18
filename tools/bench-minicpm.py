@@ -126,10 +126,18 @@ def run_multiturn(url, a):
     history = []
     for turn in range(a.turns):
         history.append({"role": "user", "content": f"Turn {turn + 1}: tell me a fun fact."})
-        m = metrics(chat(url, history, a.n, a.temp, turn))
+        resp = chat(url, history, a.n, a.temp, turn)
+        m = metrics(resp)
         m.update(mode="multiturn", prompt=f"turn {turn + 1}", seed=turn)
         rows.append(m)
-        # the assistant reply is not fed back; the growing user history is the prefix under test
+        # Feed the assistant reply back — the standard chat loop. The template renders an
+        # assistant message as the generation tail + its content, so the cached conversation
+        # (the previous prompt + the generated tokens) becomes a token prefix of this request:
+        # the prefix cache (phase 8, item 8) hits on the whole previous conversation. (Without
+        # the feedback the template inserts the next user turn where the tail was, and the
+        # common prefix stops at the tail — measured, research/01 §15.)
+        reply = (resp.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+        history.append({"role": "assistant", "content": reply})
         print(f"  turn {turn + 1}: {m['decode_tps']:.0f} tok/s, cache_n={m['cache_n']}")
     return rows
 

@@ -5,7 +5,9 @@
 
 mod driver;
 mod job;
+mod cache;
 
+use cache::PrefixCache;
 use driver::Driver;
 use crate::tower::{Tower, VisionOptions};
 use crate::worker::{Command, Failure, GenStats};
@@ -61,6 +63,8 @@ struct Shop<'g, 'm> {
     stop: Vec<u32>,
     driver: Driver<'g, 'm>,
     tower: Option<Tower>,
+    /// The last conversation's decoder state, for prefix reuse (phase 8, item 8).
+    cache: PrefixCache,
     idle: Option<Duration>,
     hud: Option<Arc<std::sync::Mutex<crate::hud::HudState>>>,
     /// Seconds of the load, for the first job that reports.
@@ -165,6 +169,7 @@ fn serve(
         stop,
         driver,
         tower,
+        cache: PrefixCache::new(),
         idle: opt.idle,
         hud: opt.hud.clone(),
         load_s: if waited { load_s } else { 0.0 },

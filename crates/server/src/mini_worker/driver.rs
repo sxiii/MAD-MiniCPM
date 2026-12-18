@@ -81,6 +81,54 @@ impl<'g, 'm> Driver<'g, 'm> {
         }
     }
 
+    /// Commits the last window's accepted columns now (the prefix-cache snapshot needs a fully
+    /// committed boundary; a plain step does this by itself, a round leaves it pending).
+    pub(super) fn flush(&mut self) -> gpu::Result<()> {
+        match self {
+            Driver::Spec(s) => s.dec.flush(),
+            Driver::Plain(d) => d.flush(),
+        }
+    }
+
+    /// Copies the GDN states into `out` (the slot-A snapshot; the KV comes with the slot B).
+    pub(super) fn save_gdn(&self, out: &mut [u8]) -> gpu::Result<()> {
+        match self {
+            Driver::Spec(s) => s.dec.save_gdn(out),
+            Driver::Plain(d) => d.save_gdn(out),
+        }
+    }
+
+    /// Copies the target KV cells `0..len` into `kv` and, in spec mode, the drafter's injected
+    /// K/V into `dkv` (empty in plain mode); the slot-B snapshot.
+    pub(super) fn save_kv(&self, kv: &mut [u8], dkv: &mut [u8], len: u32) -> gpu::Result<()> {
+        match self {
+            Driver::Spec(s) => {
+                s.dec.save_kv(kv, len)?;
+                s.drafter.save_kv(dkv, len)
+            }
+            Driver::Plain(d) => d.save_kv(kv, len),
+        }
+    }
+
+    /// Restores the state from the slot buffers: `gdn` from the chosen slot, `kv`/`dkv` from the
+    /// shared blobs (packed at `packed` cells per layer), the sequence restarting at cell `len`.
+    pub(super) fn restore(
+        &mut self,
+        gdn: &[u8],
+        kv: &[u8],
+        dkv: &[u8],
+        packed: u32,
+        len: u32,
+    ) -> gpu::Result<()> {
+        match self {
+            Driver::Spec(s) => {
+                s.dec.restore_state(gdn, kv, packed, len)?;
+                s.drafter.restore_kv(dkv, packed, len)
+            }
+            Driver::Plain(d) => d.restore_state(gdn, kv, packed, len),
+        }
+    }
+
     /// Drafts offered / accepted since the last [`Self::reset_stats`].
     pub(super) fn draft_counts(&self) -> (usize, usize) {
         match self {
