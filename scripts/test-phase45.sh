@@ -107,10 +107,6 @@ fi
 # One test per process, serially: two decoders in parallel OOM each other (and a GPU page
 # fault in one takes the whole card down with it). Each step fsyncs its marker so a reboot
 # leaves a breadcrumb of exactly which test ran last.
-step "GPU: DSpark drafter parity (dumped feats → GPU drafter vs llama.cpp path)"
-cargo test -p engine --release --test minicpm_dspark -- --ignored --nocapture --test-threads=1
-sync
-
 step "GPU: verify-window bisection (per-layer x per-column trace vs plain steps)"
 # Prints the first layer / slot / column where the window diverges from the plain steps —
 # run this when win_parity's samples differ. Does not fault (same path as win_parity).
@@ -132,5 +128,14 @@ sync
 step "GPU: spec bench (target 350+ tok/s vs 249 baseline)"
 cargo test -p engine --release --test minicpm_spec minicpm_spec_bench -- --ignored --nocapture --test-threads=1
 sync
+
+# KNOWN BUG: draft_run page-faults on the card (READ at 0x30c000, deterministic) and the
+# ring reset takes the desktop session down with it. Kept LAST so it never blocks the rest;
+# skip entirely with SKIP_DSPARK=1 until the OOB read is fixed.
+if [ "${SKIP_DSPARK:-0}" != 1 ]; then
+    step "GPU: DSpark drafter parity (KNOWN to fault — runs last for a reason)"
+    cargo test -p engine --release --test minicpm_dspark -- --ignored --nocapture --test-threads=1
+    sync
+fi
 
 step "done"
