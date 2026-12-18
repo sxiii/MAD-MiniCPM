@@ -561,10 +561,16 @@ and embedding rows. The good news from the code:
    `rope256`) stays scalar-position: its MROPE sections in the GGUF are
    degenerate `[128,0,0,0]` (temporal only), and the verifier bounds
    correctness — image contexts may cost it acceptance, which step 5 measures.
-2. [ ] **Row injection**: a prompt step that takes an embedding row for the
+2. [x] **Row injection**: a prompt step that takes an embedding row for the
    cell (canvas chunks and any precomputed rows), via the existing `STEP_EMB`
    path; `MiniCpmSpec` grows `prompt_cells(rows, pos3, …)` beside
-   `prompt_step`.
+   `prompt_step`. Done 2026-12-18: `MiniCpmDecoder::step` refactored onto a
+   private `run_step(row, tok, pos, prm)`; `step_row(row, tok, pos, prm)` feeds
+   an external 2048-float row into the same `STEP_EMB` write (`pos` stays the
+   cell index the caches advance by; the rope position comes from the step 1
+   table). `MiniCpmSpec::prompt_cells(cell0, rows, pos3, next, prm)` sets the
+   table, then one `step_row` per cell with the taps injected into the drafter
+   cache one at a time, exactly like `prompt_step`.
 3. [ ] **Oracle**: `reference::minicpm` accepts rows/positions per cell (its
    cache injection already exists for taps), so GPU decode can be checked
    against fp32 with the canvas in the prompt.

@@ -101,6 +101,33 @@ impl<'g, 'm> MiniCpmSpec<'g, 'm> {
         Ok(out)
     }
 
+    /// An image canvas (phase 6): sets the M-RoPE positions of `rows.len() / 2048` cells starting
+    /// at `cell0` — cell `i` rotates by `pos3[i]`, text continues at `next` — then runs one plain
+    /// step per row (the tower's embeddings, [`MiniCpmDecoder::step_row`]), injecting each step's
+    /// feature taps into the drafter's cache like [`MiniCpmSpec::prompt_step`]. The cells' sampled
+    /// outputs are meaningless (pad cells carry no token of interest); the caller reads the first
+    /// prediction from the step after the canvas.
+    pub fn prompt_cells(
+        &mut self,
+        cell0: u32,
+        rows: &[f32],
+        pos3: &[[u32; 3]],
+        next: u32,
+        prm: &SampleParams,
+    ) -> Result<()> {
+        assert_eq!(rows.len(), pos3.len() * 2048, "one 2048-float row per cell");
+        self.dec.set_positions(cell0, pos3, next);
+        for (i, row) in rows.chunks(2048).enumerate() {
+            let pos = cell0 + i as u32;
+            self.dec.step_row(row, 0, pos, prm)?;
+            let feats = self.dec.dump_features()?;
+            let t = Instant::now();
+            self.drafter.inject_run(&feats, pos)?;
+            self.stats.inject_s += t.elapsed().as_secs_f64();
+        }
+        Ok(())
+    }
+
     /// One speculation round: draft, verify `[anchor, p1..p3]`, accept, inject the accepted taps.
     /// Returns the round's outcome; `anchor` sits at `pos0` (the sequence's next position).
     pub fn round(

@@ -871,6 +871,22 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
 
     /// Decodes token `tok` at position `pos`, samples the next one, returns the sampler output.
     pub fn step(&mut self, tok: u32, pos: u32, p: &SampleParams) -> Result<SampleOut> {
+        // host-side embedding row into the step buffer
+        let row = quant::dequantize_rows(&self.model, &self.embd, tok as u64, 1);
+        self.run_step(&row, tok, pos, p)
+    }
+
+    /// Decodes one cell whose embedding row comes from outside (phase 6): an image canvas cell feeds
+    /// the tower's row instead of the lookup. `row` is 2048 f32; `tok` only lands in the step
+    /// buffer's word 1 (nothing reads it here — the row is authoritative), `pos` is the cell index
+    /// the caches advance by (the rope position comes from the [`MiniCpmDecoder::set_positions`]
+    /// table, not from `pos`). Otherwise exactly [`MiniCpmDecoder::step`].
+    pub fn step_row(&mut self, row: &[f32], tok: u32, pos: u32, p: &SampleParams) -> Result<SampleOut> {
+        assert_eq!(row.len(), 2048, "embedding row is 2048 floats");
+        self.run_step(row, tok, pos, p)
+    }
+
+    fn run_step(&mut self, row: &[f32], tok: u32, pos: u32, p: &SampleParams) -> Result<SampleOut> {
         assert!(pos < self.ctx, "position {pos} beyond the context {}", self.ctx);
         assert_eq!(self.awaiting, 0, "accept() the last window first");
         if self.commit > 0 {
@@ -879,8 +895,6 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         if self.cmd.is_none() {
             self.record()?;
         }
-        // host-side embedding row into the step buffer
-        let row = quant::dequantize_rows(&self.model, &self.embd, tok as u64, 1);
         // SAFETY: the GPU is idle between steps (run waits for completion).
         let b = unsafe { self.step.bytes_mut() };
         b[0..4].copy_from_slice(&pos.to_le_bytes());
