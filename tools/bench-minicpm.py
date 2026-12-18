@@ -61,7 +61,7 @@ def metrics(resp):
 
 def chat(url, messages, n, temp, seed=0):
     return post(
-        url,
+        url.rstrip("/") + "/v1/chat/completions",
         {"messages": messages, "max_tokens": n, "temperature": temp, "seed": seed},
     )
 
