@@ -800,3 +800,37 @@ correct description of the red square and gradient.
 Load: 10.58 s (cold mmap this run; 3.24 s warm in run 1), tower 3.63 s cold / 0.70 s warm,
 1047 MiB device weights. **Phase 7 is done: the MiniCPM engine serves text and canvas vision
 through the OpenAI-compatible API with DSpark speculation on the card.**
+
+## 14. Serving benchmark baseline (2026-12-18 — phase-8 plan item 1)
+
+`scripts/bench-minicpm.sh` + `tools/bench-minicpm.py` (the A/B harness) ran all four modes on the
+RX 7900 XTX. Greedy (temp 0), n=256, 5 seeds, clocks **not** pinned (the script warned — numbers
+are indicative, re-run with `amdgpu-perf-high` for clean A/B). Summary (min / median / max decode
+tok/s, acceptance = Σaccepted/Σdrafted):
+
+| mode | decode tok/s | acceptance | ttft | note |
+|---|---|---|---|---|
+| text | 144 / 223 / 292 | 45.2% | 82 ms | spread is per-prompt (below) |
+| canvas | 228 / 228 / 228 | 62.2% | 359 ms | tower cache works: 18 ms first, 0 ms repeats |
+| multiturn | 234 / 246 / 257 | 67.4% | 184 ms | `cache_n = [0,0,0,0]` — prefix caching off |
+| concurrent | (4 parallel) | 45.2% | 82 ms | **aggregate 174 tok/s — below single-stream** |
+
+Per-prompt text decode (the acceptance spread): photosynthesis ~245, history ~200, **short story
+~144**, **2+2 ~292**. The creative prompt drafts worst, the deterministic one best.
+
+What the baseline confirms:
+
+1. **Acceptance is the decode lever.** The 144–292 tok/s spread tracks drafter acceptance, which
+   tracks prompt determinism. Window width (item 6), adaptive depth (7) and drafter quality pay
+   off here — mostly on creative / long generations, where acceptance sits near 45%.
+2. **Canvas decode is steady** (228 tok/s, 62.2%) and the tower cache works (18 ms first encode,
+   0 ms on repeats) — the vision path is not the bottleneck.
+3. **Prefix caching is off** (item 8): multiturn `cache_n` is 0 on every turn, so each turn
+   re-prefills the growing history (ttft climbs 82 → 184 ms across the conversation).
+4. **Batching is off** (item 9): 4 parallel requests aggregate to 174 tok/s — *below* the
+   single-stream median (223) — because `--seqs` is 1 and the requests serialize with overhead.
+   This is the largest headroom that does not touch single-stream latency: 4 sequences could share
+   the trunk forward.
+
+The per-request JSONL (bench/results/, now git-ignored) is the raw record; this table is the
+durable one. Baseline commit: `b5eec74`.

@@ -7,3 +7,4 @@ tools/tensor-dump/mtp-dump
 tools/tensor-dump/tensor-dump
 tools/tensor-dump/tensor-dump-vk
 tools/tensor-dump/vision-dump
+/bench/results/
