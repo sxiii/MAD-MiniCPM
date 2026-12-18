@@ -93,7 +93,19 @@ fn tower_vs_reference() {
         ms.push(t.elapsed().as_secs_f64() * 1e3);
     }
     ms.sort_by(f64::total_cmp);
-    assert!(got.iter().all(|v| v.is_finite()), "non-finite embeddings");
+    if !got.iter().all(|v| v.is_finite()) {
+        let bad = got.iter().filter(|v| !v.is_finite()).count();
+        let first = got.iter().position(|v| !v.is_finite()).unwrap();
+        let hi = (first + 8).min(got.len());
+        eprintln!(
+            "non-finite: {bad} of {} values; first at {first} (cell {}, col {}): {:?}",
+            got.len(),
+            first / 2048,
+            first % 2048,
+            &got[first..hi]
+        );
+        panic!("non-finite embeddings (rerun with VIT47_BISECT=1 for the stage bisection)");
+    }
     let cells = (w / cfg.align()) * (h / cfg.align());
     assert_eq!(got.len(), cells * 2048, "{cells} cells × 2048");
 

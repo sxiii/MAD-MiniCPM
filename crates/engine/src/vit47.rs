@@ -117,7 +117,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(max_patches: u32, max_rows: u32) -> Layout {
+    fn new(max_patches: u32, max_rows: u32, max_k: u32) -> Layout {
         let np = pad(max_patches) as u64;
         let mut off = 0u64;
         let mut take = |bytes: u64| {
@@ -128,7 +128,7 @@ impl Layout {
         let x = take(np * W as u64 * 4);
         let o = take(np * W as u64 * 4);
         let c = take(np * max_rows as u64 * 4);
-        let t = take(x_bytes(pad(max_patches), 4608));
+        let t = take(x_bytes(pad(max_patches), max_k));
         let qkv = take(np * 3 * 16 * 80 * 2);
         let hr = take(np * W as u64 * 4);
         let wqkv = take(np * 3 * W as u64 * 4);
@@ -296,7 +296,10 @@ impl Vit47 {
         }
         let bytes = off;
         let max_rows = mats.iter().map(|m| pad(m.rows)).max().unwrap();
-        let lay = Layout::new(max_patches, max_rows);
+        // the activation tiles hold the widest K of any GEMM — the merger's ds FFN is 17216-wide,
+        // far beyond the 4608 the LN/gather rows are
+        let max_k = mats.iter().map(|m| m.k).max().unwrap();
+        let lay = Layout::new(max_patches, max_rows, max_k);
 
         // build the tiles
         let mut host = vec![0u8; bytes as usize];
@@ -757,6 +760,14 @@ impl Vit47 {
 
     /// The whole tile: pixels at `io + lay.px`, `n = pw · ph` patches, embeddings at `io + lay.emb`.
     fn record(&self, r: &mut gpu::Recorder<'_>, g: &Geom) {
+        self.record_upto(r, g, u32::MAX);
+    }
+
+    /// The tile up to stage `upto` — the bisection unit of [`Self::encode_bisect`]: stage 0 is
+    /// the patch embedding, `1..=insert_lid` the blocks before the merger, `insert_lid + 2` the
+    /// merger, the next `layers − insert_lid − 1` the blocks after it, and the last stage the
+    /// final merger. `u32::MAX` records everything.
+    fn record_upto(&self, r: &mut gpu::Recorder<'_>, g: &Geom, upto: u32) {
         let (n, np, pw) = (g.n, g.np, g.pw);
         let (wa, ia) = (self.wa, self.io.addr);
         // patch-14 im2col → tiles → GEMM → + (patch bias + position rows)
@@ -769,15 +780,95 @@ impl Vit47 {
         self.mul(r, 0, n, W);
         self.add(r, wa + self.lay.c, ia + self.lay.add, wa + self.lay.x, W, W, n, 1);
         r.barrier();
+        if upto == 0 {
+            return;
+        }
         let mut pending = None;
         for il in 0..=self.cfg.insert_lid {
             pending = Some(self.block(r, 1 + 4 * il, il, n, pending));
+            if (il + 1) as u32 == upto {
+                return;
+            }
         }
         let nt = self.merger(r, g, pending.unwrap());
+        if (self.cfg.insert_lid + 2) as u32 == upto {
+            return;
+        }
         for il in (self.cfg.insert_lid + 1)..self.cfg.layers {
             pending = Some(self.block(r, 1 + 4 * il, il, nt, pending));
+            if (il + 2) as u32 == upto {
+                return;
+            }
         }
         self.project(r, g, nt, pending.unwrap());
+    }
+
+    fn stage_name(&self, s: u32) -> String {
+        let il = self.cfg.insert_lid as u32;
+        if s == 0 {
+            "embed".into()
+        } else if s <= il + 1 {
+            format!("block {}", s - 1)
+        } else if s == il + 2 {
+            "merger".into()
+        } else if s <= self.cfg.layers as u32 + 1 {
+            format!("block {}", s - 2)
+        } else {
+            "project".into()
+        }
+    }
+
+    /// `VIT47_BISECT=1`: the tower stage by stage, every stage in its own command buffer, and
+    /// `x` — the embeddings at the end — checked for non-finite values on the host. The first
+    /// bad stage names the kernel group that poisons the tile; later stages would only inherit
+    /// it, so the scan stops there.
+    fn encode_bisect(&mut self, gpu: &Gpu, pw: u32, ph: u32) -> Result<Vec<f32>> {
+        let last = (self.cfg.layers + 2) as u32;
+        for upto in 0..=last {
+            let g = self.geoms.get(&(pw, ph)).unwrap();
+            let mut r = gpu.record(false)?;
+            self.record_upto(&mut r, g, upto);
+            let cmds = r.finish()?;
+            gpu.run(&cmds)?;
+            let n = if (upto as usize) <= self.cfg.insert_lid + 1 { g.n } else { g.nds };
+            let mut xb = vec![0u8; (n * W * 4) as usize];
+            gpu.download(&self.work, self.wa + self.lay.x, &mut xb)?;
+            let xs: Vec<f32> = xb.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            if let Some(i) = xs.iter().position(|v| !v.is_finite()) {
+                let hi = (i + 4).min(xs.len());
+                eprintln!(
+                    "bisect: stage {upto} ({}): x[{i}] = {:?} non-finite (row {}, col {} of {n}×{W})",
+                    self.stage_name(upto),
+                    &xs[i..hi],
+                    i / W as usize,
+                    i % W as usize
+                );
+                break;
+            }
+            if upto == last {
+                let cells = g.cells;
+                let mut eb = vec![0u8; (cells * PROJ * 4) as usize];
+                gpu.download(&self.io, self.io.addr + self.lay.emb, &mut eb)?;
+                let es: Vec<f32> = eb.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                match es.iter().position(|v| !v.is_finite()) {
+                    Some(i) => {
+                        let hi = (i + 4).min(es.len());
+                        eprintln!(
+                            "bisect: stage {last} (project): emb[{i}] = {:?} non-finite (row {}, col {})",
+                            &es[i..hi],
+                            i / PROJ as usize,
+                            i % PROJ as usize
+                        );
+                    }
+                    None => eprintln!("bisect: all {last} stages finite, embeddings ok"),
+                }
+            } else {
+                eprintln!("bisect: stage {upto} ({}) ok", self.stage_name(upto));
+            }
+        }
+        let g = self.geoms.get(&(pw, ph)).unwrap();
+        let cells = (g.n / 16) as usize;
+        Ok(floats(&mut self.io, self.lay.emb, cells * PROJ as usize).to_vec())
     }
 
     /// Encodes one preprocessed tile: `[cells][2048]` embeddings, row-major over the cell grid.
@@ -803,6 +894,9 @@ impl Vit47 {
                 }
             });
         self.wa = self.work.addr;
+        if std::env::var("VIT47_BISECT").is_ok() {
+            return self.encode_bisect(gpu, pw, ph);
+        }
         let mut r = gpu.record(false)?;
         self.record(&mut r, g);
         let cmds = r.finish()?;

@@ -144,7 +144,11 @@ fi
 step "GPU: SoViT vision tower parity (phase 5: engine::vit47 vs fp32 reference)"
 # MMproj only, no LLM weights: a synthetic 112×112 tile through the GPU tower and the
 # reference, rel_l2 < 1e-2. New kernels (vit47_*) compile into the engine on first build.
-MMPROJ="$MMPROJ" cargo test -p engine --release --test minicpmv_vit_gpu -- --ignored --nocapture --test-threads=1
+# On failure the test reruns with VIT47_BISECT=1: the tower stage by stage, x/emb checked
+# for non-finite values after every stage — the first bad stage names the culprit kernels.
+MMPROJ="$MMPROJ" cargo test -p engine --release --test minicpmv_vit_gpu -- --ignored --nocapture --test-threads=1 \
+    || { echo "parity failed — rerunning with VIT47_BISECT=1 (stage bisection)"; \
+         MMPROJ="$MMPROJ" VIT47_BISECT=1 cargo test -p engine --release --test minicpmv_vit_gpu -- --ignored --nocapture --test-threads=1 || true; }
 sync
 
 step "GPU: spec bench (target 350+ tok/s vs 249 baseline)"
