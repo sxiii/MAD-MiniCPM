@@ -619,6 +619,20 @@ and embedding rows. The good news from the code:
    one that matches the claim — the two GPU runs (which differ only in the
    tower's rows): same tokens plus KL < 0.5 between them, the oracle KL
    printed for the record.
+   Fourth pass: sections 1–3 green — tower rows KL 3.22e-2 vs the CPU-rows
+   GPU run, same tokens. Section 4 failed on two test bugs, not engine bugs:
+   (a) it moved section 3's decoder into `MiniCpmSpec` without `reset()`, so
+   the GDN recurrent state from section 3's four generated tokens carried into
+   the fresh canvas prompt — the spec run continued the prompt naturally
+   (`[760, 6511, 314, 9338]` = "The capital of France is") while the plain
+   comparison was contaminated; fixed with `spec.dec.reset()` after
+   construction. (b) section 1's oracle fed the post-canvas text via `r.step`,
+   which pushes cell indices as positions, while the GPU table tail correctly
+   holds the advanced positions `[cell − 63; 3]` (= `pos_0 + n_pos + k`:
+   VISION_END 8, post 9, 10); the oracle now feeds `VISION_END` + post via
+   `step_row` with dequantized rows at `[tp0 + k; 3]`, `tp0 = pos_0 + n_pos`.
+   Section 1 passed by luck (the degenerate noise image hides position drift);
+   section 2's identity oracle stays all-`step` (consistent by construction).
 5. [~] **dspark + bench with an image** (the drafter's taps see image cells;
    check acceptance does not collapse), then serving on the MiniCPM worker.
    Bench done 2026-12-18: `canvas_spec_bench` in `minicpmv_vit_llm.rs` runs

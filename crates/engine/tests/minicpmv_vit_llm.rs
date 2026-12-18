@@ -173,12 +173,18 @@ fn canvas_prompt() {
     for (i, row) in cv.rows.chunks(2048).enumerate() {
         r.step_row(&mut st, row, cv.pos[i]);
     }
-    r.step(&mut st, VISION_END);
-    for &t in &post[..post.len() - 1] {
-        r.step(&mut st, t);
+    // text after the canvas resumes at the advanced positions the GPU table tail holds
+    // (pos_0 + n_pos + k on all axes) — r.step would push cell indices instead
+    let tail = std::iter::once(VISION_END).chain(post.iter().copied()).collect::<Vec<u32>>();
+    let tail_rows: Vec<Vec<f32>> = tail
+        .iter()
+        .map(|&t| rw.token_embd.dequant_rows(&rw.model, t as u64, 1))
+        .collect();
+    let tp0 = pos_0 + cv.n_pos;
+    let mut want = r.step_row(&mut st, &tail_rows[0], [tp0; 3]);
+    for (k, row) in tail_rows.iter().enumerate().skip(1) {
+        want = r.step_row(&mut st, row, [tp0 + k as u32; 3]);
     }
-    // the last prompt token's logits: the oracle's first prediction
-    let want = r.step(&mut st, post[post.len() - 1]);
     let (kl, rel) = (dump::kl_logits(&lg, &want), dump::diff(&lg, &want).rel_l2);
     println!(
         "{} cells (canvas): GPU vs fp32 oracle KL {kl:.2e}, rel-L2 {rel:.2e}; top-1 {} / {}",
@@ -271,6 +277,8 @@ fn canvas_prompt() {
     let (dft, _) = load(&g, &dmodel, 1 << 28).unwrap();
     let drafter = DsparkDrafter::new(&g, &model, &dw, &dmodel, &dft, CTX, false).unwrap();
     let mut spec = MiniCpmSpec::new(dec, drafter, vec![cfg.eos, cfg.pad]);
+    // a fresh sequence: the decoder still holds section 3's KV and GDN state
+    spec.dec.reset().unwrap();
     spec.prompt_step(ids[0], 0, &prm).unwrap();
     for (i, &id) in ids.iter().enumerate().skip(1) {
         spec.prompt_step(id, i as u32, &prm).unwrap();
