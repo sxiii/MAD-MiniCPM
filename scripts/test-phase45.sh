@@ -25,7 +25,7 @@ step "CPU: DSpark drafter parity vs llama.cpp dump"
 if [ ! -f "$DUMPS/dspark-dump/r0/path.txt" ]; then
     echo "regenerating oracle dump (CPU, ~minutes)..."
     "$REPO/tools/tensor-dump/dspark-dump" -m "$TARGET" -d "$DRAFTER" \
-        -o "$DUMPS/dspark-dump" -t 760,6511,314,9338,369 --threads "$THREADS" || exit 1
+        -o "$DUMPS/dspark-dump/r0" -t 760,6511,314,9338,369 --threads "$THREADS" || exit 1
 fi
 cargo test -p reference --release --test dspark_parity -- --ignored --nocapture
 
@@ -38,7 +38,7 @@ for img in "small 400 300" "large 1000 800"; do
     set -- $img
     name=$1; w=$2; h=$3
     rgb=$DUMPS/vision/$name.rgb
-    if [ ! -f "$rgb" ]; then
+    if [ ! -s "$rgb" ]; then
         python3 - "$rgb" "$w" "$h" <<'EOF'
 import sys, math
 path, w, h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
