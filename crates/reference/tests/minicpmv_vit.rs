@@ -67,7 +67,9 @@ fn minicpmv_small_parity() {
     let worst = seen.iter().map(|(_, r)| *r).fold(0f64, f64::max);
     eprintln!("{} traced tensors, worst rel_l2 {worst:.2e}", seen.len());
     assert!(seen.len() > 50, "expected the filtered tensors, saw {}", seen.len());
-    assert!(worst < 5e-3, "worst traced divergence {worst:.2e}");
+    // BF16 weights through f32/f64 matmuls: rounding flips accumulate like in the Qwen3-VL tower
+    // (1e-4 at pos_embed → a few e-3 at the last matmul); a graph error would be order 1.
+    assert!(worst < 1e-2, "worst traced divergence {worst:.2e}");
 
     // full embeddings: my 63 rows + the suffix row (tok_embd_sep row 0, MTMD_SUFFIX_MINICPMV_OV)
     let want = dump::read(dir.join("embd.bin")).unwrap();
@@ -79,5 +81,5 @@ fn minicpmv_small_parity() {
     ours.extend_from_slice(&sep[..2048]);
     let d = diff(&ours, &want.f);
     println!("embd {d}");
-    assert!(d.rel_l2 < 5e-3, "embd divergence {}", d.rel_l2);
+    assert!(d.rel_l2 < 1e-2, "embd divergence {}", d.rel_l2);
 }

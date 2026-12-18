@@ -203,7 +203,7 @@ impl<'m> Vit47<'m> {
         let k = self.linear(&format!("{b}.attn_k"), &h);
         let v = self.linear(&format!("{b}.attn_v"), &h);
         let a = self.attend(&q, &k, &v, None);
-        let a = self.linear(&format!("{b}.attn_o"), &a);
+        let a = self.linear(&format!("{b}.attn_out"), &a);
         tr(trace, "attn_out", &a);
         x.iter_mut()
             .zip(&a)
@@ -242,7 +242,7 @@ impl<'m> Vit47<'m> {
         let k = self.linear("v.vit_merger.attn_k", &reordered);
         let v = self.linear("v.vit_merger.attn_v", &reordered);
         let mut a = self.attend(&q, &k, &v, Some(4));
-        a = self.linear("v.vit_merger.attn_o", &a);
+        a = self.linear("v.vit_merger.attn_out", &a);
         if let Some(t) = trace {
             t("vit_merger_attn_out", &a);
         }
