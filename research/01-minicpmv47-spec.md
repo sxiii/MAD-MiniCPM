@@ -1074,3 +1074,33 @@ grouped ≤ 4 — the §16 grouping code at d514d9b is the reference) would put 
 back on top of the batch's ~1.6×. And the serialized prompt phase shows in the late arrival's
 ttft; a batched prefill is its own project. The aggregate now scales with the streams instead of
 fighting them — the §14 headroom is closed.
+
+## 20. Item 9 follow-ups — the four-slot batch and why the batched drafter stays closed
+
+**The four-slot batch** (§19's follow-up, shipped and measured): the last job of a batch keeps
+slot 0 — the prompt scratch becomes its home, because its prompt was the last to run there
+(`slot_of`: jobs 0..k take slots 1..k, the last takes 0) — so `--batch 4` batches four streams,
+not three. The drain goes to `seq_cap`.
+
+**The measurement** (run 20261219-003808, `CONCUR=8`, n=256): 8 requests, 326 tok/s aggregate —
+but the per-stream rates tell the real story: the 4-way batch runs at **154.7 tok/s per stream**
+(6.46 ms rounds), the 3-way at 189.4 (5.27 ms), the solo spec round at 239.5 (12.6 ms). Steady
+state: 4 × 154.7 ≈ **619 aggregate potential — 2.6× the single stream**; the measured 326 is
+bench-shape: the first request runs solo (~1.1 s of the 4.75 s wall — the worker takes it the
+moment the queue is empty), two 2+2 streams retire after 7 tokens, the prompt phase is serial
+(ttft up to 327 ms), and at n=256 the batches are up and down inside seconds. The four-slot path
+ran on-card without a fault.
+
+**Why the batched drafter (the original 9d) stays closed**: the trunk's columns are nearly free —
+a 3-column batch round costs 5.27 ms against the spec round's 12.6, so the drafter *is* the spec
+round's cost. But the verify ceiling is 4 columns total (the kernels; §16), so a speculative batch
+fits only as 2 streams × 2 columns: 2 × (1 + p1-acceptance) tokens per (6.5 ms trunk + batched
+drafter ~1.5 ms) ≈ 375 aggregate — *below* the plain 4-way's 619. A batched drafter only pays
+once the column ceiling breaks (K × W > 4), which is the item-6 kernel project (mvr grouping
+d514d9b + MAXC gdn kernels 111646b, both in history) — and item 6 measured the drafter *worse* at
+wider windows. The aggregate now scales with the streams (174 → 280 measured, ~619 steady-state
+potential); the spec-on-batch direction is closed with the arithmetic above.
+
+A knob for later if concurrent latency matters: a short coalescing window after the first arrival
+(vLLM-style) would pack the first batch to 4 instead of solo+3 — at a few ms of single-request
+TTFT. Not measured, not shipped.
