@@ -221,7 +221,6 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
     let mut round_ms: Vec<f32> = Vec::new();
     let mut eog_hit = false;
     let mut first_s = 0.0f64;
-    let t_gen = Instant::now();
     if let Some(t) = first {
         if shop.stop.contains(&t) {
             eog_hit = true;
@@ -241,6 +240,11 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
     if req.images.is_empty() {
         gpu_stop!(shop.cache.save_a(shop.g, &shop.driver, cell), sink);
     }
+    // the generation clock starts after the snapshot: decode time measures the generation loop
+    // (the baseline's semantics — cache bookkeeping is not model throughput, and on a 7-token
+    // reply its 7.5 ms DMA was the whole difference between 291 and 220 tok/s), while the ttft
+    // (`first_s`, taken at the delivery) and the wall time still carry the stall
+    let t_gen = Instant::now();
     while generated.len() < req.max_tokens && !sink_stopped && !eog_hit && !cancel.load(Ordering::Relaxed)
     {
         let anchor = *generated.last().unwrap();

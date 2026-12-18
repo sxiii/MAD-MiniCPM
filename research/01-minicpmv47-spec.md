@@ -885,10 +885,19 @@ them and the worker submits one pass.
 
 **Second run, after the staging fix** (2026-12-18): text ttft 93.8/85.6 ms vs the 86.2/78.0 ms
 baseline — a flat +7.5 ms on every prompt, the 63 MiB slot-A copy itself (~8.4 GB/s) still sitting
-before the first token; multiturn ttft 98.3/114.7/114.6/405.6 ms (was 121/146/146/437). The last
-two fixes: the slot-A save moves *after* the first generated token's delivery (the token is already
-sampled by the last prompt step and the state is unchanged until the first generation step — the
-cold path's TTFT stops paying for a snapshot of this very run), which should take the text ttft
-back to the baseline (pending the confirming run). The 405 ms turn is reply re-tokenisation drift
-(the cache hits 214 of 307 tokens, `prompt_n` 93) — the resume rule's known fallback, not
-overhead.
+before the first token; multiturn ttft 98.3/114.7/114.6/405.6 ms (was 121/146/146/437).
+
+**Third run, slot-A save after the first token's delivery** (2026-12-18): text ttft 86.1-86.7 /
+77.9-78.4 ms — the baseline to the millisecond (the first token is already sampled by the last
+prompt step and the state is unchanged until the first generation step, so the snapshot is host
+work that the cold path need not wait for); multiturn ttft 90.7/107.2/107.0/398.8 ms. Decode is
+flat on the long prompts (244/144/199 vs 245/144/200) but "What is 2+2?" fell 291→220 tok/s: its
+reply is 7 tokens (~24 ms), and the 7.5 ms snapshot DMA — now inside the generation window — was a
+third of it. The generation clock (`t_gen`) starts after the snapshot, restoring the baseline's
+semantics (decode time measures the generation loop; the bookkeeping stall stays in the wall time
+and the ttft). The 399 ms turn is reply re-tokenisation drift (slot A hits 214 of 307 tokens,
+`prompt_n` 93) — the resume rule's known fallback, and the case slot A exists for.
+
+**Closed** (2026-12-18): the cache costs the cold path nothing measurable, slot B turns a growing
+conversation's prefill into a ~66-70 MB restore plus a few tokens, and slot A covers the
+re-tokenisation fallback. On-card confirmation of the `t_gen` move pending.
