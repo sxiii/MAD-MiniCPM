@@ -255,9 +255,7 @@ impl MoeKernels {
         routed: bool,
         shared: bool,
     ) {
-        // the routed-expert kernels serve at most 4 verification columns at once; wider windows
-        // split their columns into groups of 4 below (the dense sections take any width)
-        assert!((1..=16).contains(&cols), "1..=16 columns");
+        assert!((1..=4).contains(&cols), "1..=4 columns");
         // dense mat-vec for all columns: inputs k floats apart, outputs `rows` floats apart
         let one = |r: &mut Recorder<'_>, m: &Mat, k: u64, rows: u32, x: u64, y: u64| {
             mv.record_batch(
@@ -301,31 +299,20 @@ impl MoeKernels {
         }
         r.barrier();
         // 3. routed gate/up over the hit list; shared down
-        // slot b = column b / 8, hit b % 8: reads x[b / 8], writes [b][512]. The routed-expert
-        // kernels serve 4 verification columns at once (the 32-lane ballot owns 8 slots per
-        // column, inc/expert_slots.glsl); a wider window runs its columns in groups of 4 — the
-        // same weight traffic, one more launch per extra group (TODO K3 keeps the kernels ≤ 4).
+        // slot b = column b / 8, hit b % 8: reads x[b / 8], writes [b][512]
+        let gu = |m: &Mat| Batch {
+            slots: cols * N_USED,
+            expert_cols: cols,
+            ids: s.ids,
+            w_stride: m.stride,
+            x_stride: 2048,
+            y_stride: FF,
+            x_div: N_USED,
+            ..Batch::ONE
+        };
         if routed {
-            let mut c0 = 0u32;
-            while c0 < cols {
-                let gcols = (cols - c0).min(4);
-                let goff = c0 as u64;
-                let gu = |m: &Mat| Batch {
-                    slots: gcols * N_USED,
-                    expert_cols: gcols,
-                    ids: s.ids + goff * N_USED as u64 * 4,
-                    w_stride: m.stride,
-                    x_stride: 2048,
-                    y_stride: FF,
-                    x_div: N_USED,
-                    ..Batch::ONE
-                };
-                let gx = x + goff * 2048 * 4;
-                let gy = goff * N_USED as u64 * FF as u64 * 4;
-                mv.record_batch(r, w.gate.ty, w.gate.addr, 2048, FF, gx, s.g + gy, &gu(&w.gate));
-                mv.record_batch(r, w.up.ty, w.up.addr, 2048, FF, gx, s.u + gy, &gu(&w.up));
-                c0 += gcols;
-            }
+            mv.record_batch(r, w.gate.ty, w.gate.addr, 2048, FF, x, s.g, &gu(&w.gate));
+            mv.record_batch(r, w.up.ty, w.up.addr, 2048, FF, x, s.u, &gu(&w.up));
         }
         if shared {
             one(r, &w.sh_down, FF as u64, 2048, s.sh, s.sy);
@@ -340,34 +327,26 @@ impl MoeKernels {
             self.swiglu(r, s.g, s.u, s.h, cols * N_USED * FF);
         }
         r.barrier();
-        // 5. routed down (the same groups of 4 columns as the gate/up above)
+        // 5. routed down
         if routed {
-            let mut c0 = 0u32;
-            while c0 < cols {
-                let gcols = (cols - c0).min(4);
-                let goff = c0 as u64;
-                mv.record_batch(
-                    r,
-                    w.down.ty,
-                    w.down.addr,
-                    FF as u64,
-                    2048,
-                    s.h + goff * N_USED as u64 * FF as u64 * 4,
-                    s.ys + goff * N_USED as u64 * 2048 * 4,
-                    &Batch {
-                        slots: gcols * N_USED,
-                        expert_cols: gcols,
-                        ids: s.ids + goff * N_USED as u64 * 4,
-                        w_stride: w.down.stride,
-                        x_stride: FF,
-                        y_stride: 2048,
-                        ..Batch::ONE
-                    },
-                );
-                c0 += gcols;
-            }
-            // the lora path runs the whole window's slots in one call; it only exists where the
-            // window is at most 4 columns wide (qwen4), so it needs no grouping
+            mv.record_batch(
+                r,
+                w.down.ty,
+                w.down.addr,
+                FF as u64,
+                2048,
+                s.h,
+                s.ys,
+                &Batch {
+                    slots: cols * N_USED,
+                    expert_cols: cols,
+                    ids: s.ids,
+                    w_stride: w.down.stride,
+                    x_stride: FF,
+                    y_stride: 2048,
+                    ..Batch::ONE
+                },
+            );
             if let Some(l) = &w.down_lora {
                 self.lora
                     .expert_mat(r, l, s.h, s.ys, FF, 2048, cols * N_USED, FF, 2048, 1, s.ids);

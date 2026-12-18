@@ -7,40 +7,35 @@
 // (win = last 3 of [win | store[0..n)]), then computes this window's columns from [win | x_0 .. x_cols-1]
 // and leaves its own raw inputs in `store` for the next commit.
 #include "common.glsl"
-// The window kernels serve windows up to this many columns wide; the arrays below size by it
-// and every loop stays bounded by `cols`, so a narrower engine (qwen4's 4) is unaffected.
-#ifndef MAXC
-#define MAXC 6u
-#endif
 layout(local_size_x = 128) in;
 layout(push_constant, scalar) uniform P {
-    U32Buf step;  // u32[2] = columns of the previous window to commit (0..MAXC)
+    U32Buf step;  // u32[2] = columns of the previous window to commit (0..4)
     F32Buf qkv;   // f32[cols][stride]: projection outputs, the first 8192 of each column are used
     F32Buf w;     // f32[4 × 8192], w[k + 4 c]
     F32Buf win;   // f32[3 × 8192] conv window of the committed sequence, oldest first
     F32Buf outv;  // out f32[cols][8192]: q (normed) | k (normed) | v
-    F32Buf store; // f32[MAXC][8192]: raw conv inputs, in = previous window, out = this window
+    F32Buf store; // f32[4][8192]: raw conv inputs, in = previous window, out = this window
     float eps;
     uint cols;
     uint stride;
     uint pad;
 } p;
-shared float part[4 * MAXC];
+shared float part[16];
 #include "ordered_sum.glsl"
 void main() {
     uint c = gl_GlobalInvocationID.x;
-    uint n = min(p.step.v[2], MAXC);
-    float h[3 + MAXC];
+    uint n = min(p.step.v[2], 4u);
+    float h[7];
     h[0] = p.win.v[c]; h[1] = p.win.v[8192u + c]; h[2] = p.win.v[16384u + c];
-    for (uint i = 0u; i < MAXC; i++) h[3u + i] = i < n ? p.store.v[8192u * i + c] : 0.0;
-    float s[3 + MAXC];
+    for (uint i = 0u; i < 4u; i++) h[3u + i] = i < n ? p.store.v[8192u * i + c] : 0.0;
+    float s[7];
     s[0] = h[n]; s[1] = h[n + 1u]; s[2] = h[n + 2u];
     if (n > 0u) {
         p.win.v[c] = s[0];
         p.win.v[8192u + c] = s[1];
         p.win.v[16384u + c] = s[2];
     }
-    for (uint i = 0u; i < MAXC; i++) {
+    for (uint i = 0u; i < 4u; i++) {
         s[3u + i] = 0.0;
         if (i < p.cols) {
             s[3u + i] = p.qkv.v[p.stride * i + c];

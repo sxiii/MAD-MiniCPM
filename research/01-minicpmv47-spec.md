@@ -905,3 +905,43 @@ unchanged (183.0/235.9/258.4, 61.5%, ttft 107.1 ms, `cache_n` [0, 91, 190, 214])
 **Closed** (2026-12-18): the cache costs the cold path nothing measurable, slot B turns a growing
 conversation's prefill into a ~66-70 MB restore plus a few tokens, and slot A covers the
 re-tokenisation fallback (the 399 ms turn: 214 of 307 tokens restored instead of a cold start).
+
+## 16. Item 6 experiment — the verify window 4 → 6 columns (measured, reverted)
+
+**The hypothesis** (§14): acceptance is the decode lever, and a wider window should carry more
+accepted tokens per round — the payoff expected on the creative prompts whose acceptance sits near
+45%.
+
+**The implementation.** `WIN_COLS` is a derived constant (the layouts, the scratch and the
+dispatches scale with it), and most of the path proved column-generic: the mv kernels take `NCOL`
+as a specialization constant (`skeleton_columns` covers 1..=16), the attn grids index the column
+from `gl_WorkGroupID.y`, the sampler dispatches per column. Two ceilings were real. The mvr routed
+experts serve `NCOL ≤ 4` (the 32-lane ballot owns 8 slots per column, the row walk is built for one
+and two columns at once — TODO K3): the window's routed gate/up and down split into groups of 4
+(6 columns ran as 4+2). And `gdn_conv_win` / `gdn_delta_win` were written for 1..=4 with
+fixed-size per-column arrays: the first on-card run page-faulted the card (READ_INVALID — `s[8]` of
+`s[7]`, `part[23]` of `part[16]`, `k_n[5]` of `k_n[4]`); widening them to `MAXC = 6` fixed the
+fault.
+
+**The measurement** (text mode, 5 seeds each, the same session that closed item 8):
+
+| prompt | 4 cols | 6 cols |
+|---|---|---|
+| photosynthesis | 245 | 239 |
+| short story | 144 | **120** |
+| history | 200 | **176** |
+| 2+2 | 291 | **236** |
+| acceptance | 45.2% | 31.2% |
+| ttft | 82.2 ms | 82.1 ms |
+
+Tokens per round rose 2.36 → 2.56 (+8.5%), but the round time rose ~20% — the GDN delta rule's
+register pressure at six columns, the dense projections leaving the `dense_rows` fast path, the
+mvr 4+2 split and two extra draft steps — and throughput fell 3-19%. The drafter's quality at
+columns 4-5 caps the gain: the acceptance rule keeps the output the greedy reference whatever the
+window, so nothing is lost by reverting, and no implementation closes a gap this wide. **Reverted**
+(the three commits: the constant and the store sizing, the mvr grouping, the kernel widening).
+
+**The note for item 7** (adaptive depth): the window recordings are per width (`cmd_win[cols-1]`,
+1..=4) and the kernels are generic at 1..=4 — a *narrower* adaptive window (2-3 columns when
+acceptance runs low) needs no kernel work, and the creative prompts' 144 tok/s is where it would
+pay. The wider direction is measured dead.

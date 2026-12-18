@@ -1,10 +1,5 @@
 // GDN gated delta rule for a verify window of `cols` columns (TODO 6.3 / 6.4), same arithmetic per column as
 // gdn_delta.comp. Grid (4, 32): y = value head j, x = block of 32 rows; 128 threads = 4 waves × 8 rows.
-// Windows up to MAXC columns wide; the per-column arrays size by it and the loops stay bounded by
-// `cols`, so a narrower engine (qwen4's 4) is unaffected.
-#ifndef MAXC
-#define MAXC 6u
-#endif
 // The state is NOT advanced by this window's columns. Each row is read once; the accepted prefix of the
 // previous window (n = step word 2 columns, inputs in st_qkv / st_ba) is applied and written back (the lazy
 // commit, only if n > 0), then this window's columns run on the row in registers and only write o.
@@ -21,11 +16,11 @@ layout(local_size_x = 128) in;
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer V4Buf { vec4 v[]; };
 layout(push_constant, scalar) uniform P {
     V4Buf s;        // f32[32 × 128 × 128]
-    U32Buf step;    // u32[2] = columns of the previous window to commit (0..MAXC)
+    U32Buf step;    // u32[2] = columns of the previous window to commit (0..4)
     V4Buf qkv;      // f32[cols][8192] conv output of this window: q | k | v
     F32Buf ba;      // f32[cols][64]
-    V4Buf st_qkv;   // f32[MAXC][8192] conv output of the previous window
-    F32Buf st_ba;   // f32[MAXC][64]
+    V4Buf st_qkv;   // f32[4][8192] conv output of the previous window
+    F32Buf st_ba;   // f32[4][64]
     F32Buf dt_bias; // f32[32]
     F32Buf a;       // f32[32]
     F32Buf o;       // out f32[cols][4096]
@@ -40,9 +35,9 @@ void gate(F32Buf ba, uint col, uint j, out float beta, out float decay) {
 }
 void main() {
     uint j = gl_WorkGroupID.y, h = j % 16u, lane = gl_SubgroupInvocationID;
-    uint n = min(p.step.v[2], MAXC);
-    float beta_c[MAXC], decay_c[MAXC], beta_n[MAXC], decay_n[MAXC];
-    vec4 k_c[MAXC], k_n[MAXC], q_n[MAXC];
+    uint n = min(p.step.v[2], 4u);
+    float beta_c[4], decay_c[4], beta_n[4], decay_n[4];
+    vec4 k_c[4], k_n[4], q_n[4];
     for (uint i = 0u; i < n; i++) {
         gate(p.st_ba, i, j, beta_c[i], decay_c[i]);
         k_c[i] = p.st_qkv.v[2048u * i + 512u + h * 32u + lane];
