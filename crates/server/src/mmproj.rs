@@ -39,6 +39,28 @@ pub fn plan(a: &[String], ctx: u32) -> Result<Plan, String> {
         None => None,
         Some(p) => {
             let m = model::gguf::Model::open(&p).map_err(|e| e.to_string())?;
+            let reserve = parsed("--vision-reserve", "256")
+                .parse::<u64>()
+                .ok()
+                .filter(|&mib| mib <= 1 << 20)
+                .ok_or("--vision-reserve: MiB")?
+                << 20;
+            // MiniCPM-V 4.7's SoViT tower keeps its own buffers (no prefill scratch to fit), and a
+            // canvas is bounded by the slice plan's largest chunk — the context is the cap
+            if vision::minicpmv::Config47::from_gguf(&m).is_ok() {
+                let cap = ctx.min(vision::MAX_TOKENS);
+                return Ok(Plan {
+                    min,
+                    max,
+                    strict_max,
+                    cap,
+                    options: Some(server::tower::VisionOptions {
+                        mmproj: p.into(),
+                        max_tokens: cap,
+                        reserve,
+                    }),
+                });
+            }
             let cfg = vision::Config::from_gguf(&m).map_err(|e| e.to_string())?;
             // Validate against the smaller guaranteed plan before the GPU is opened.
             let chunk = engine::decode::Decoder::prefill_chunk().unwrap_or(1024);
@@ -56,12 +78,6 @@ pub fn plan(a: &[String], ctx: u32) -> Result<Plan, String> {
                     room >> 20
                 ));
             }
-            let reserve = parsed("--vision-reserve", "256")
-                .parse::<u64>()
-                .ok()
-                .filter(|&mib| mib <= 1 << 20)
-                .ok_or("--vision-reserve: MiB")?
-                << 20;
             Some(server::tower::VisionOptions {
                 mmproj: p.into(),
                 max_tokens: cap,

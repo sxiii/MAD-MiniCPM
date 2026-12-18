@@ -7,7 +7,7 @@ amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an O
   amd-engine-server [--model FILE] [--model-id NAME] [--host 127.0.0.1] [--port 8090] [--ctx 131072]
       [--device INDEX|NAME] [--list-devices] [--seqs 1] [--kv-hot N] [--ngram FILE] [--lora FILE]
       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--image-strict-max]
-      [--vision-reserve 256]]
+      [--vision-reserve 256]] [--drafter FILE]
       [--preload] [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
       [--suffix auto|K | --no-suffix] [--shortlist 40960] [--prefill f16|dense|split]
       [--hud | --no-hud] [--round-log FILE] [--alias NAME] [--temp N] [--top-p N]
@@ -48,6 +48,7 @@ Model and endpoint
                           (0 to 40, default 0). GPU reads over PCIe can be much slower.
   --list-devices       print the cards the Vulkan loader offers, and exit
   --mmproj FILE        vision projector: accept images in requests
+  --drafter FILE       DSpark drafter GGUF: speculation on the MiniCPM engine (qwen35moe model)
   --image-min-tokens N, --image-max-tokens N
                        resize targets, 8 to 4096 (1024 both). Grid rounding can exceed the target.
   --image-strict-max   fit oversized grids within --image-max-tokens, even below the minimum target
@@ -115,7 +116,7 @@ The model is opened at start and loaded into VRAM by the first chat request (--p
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 36] = [
+const VALUES: [&str; 37] = [
     "--ngram",
     "--lora",
     "--park",
@@ -143,6 +144,7 @@ const VALUES: [&str; 36] = [
     "--prefill",
     "--prefill-chunk",
     "--mmproj",
+    "--drafter",
     "--image-min-tokens",
     "--image-max-tokens",
     "--vision-reserve",

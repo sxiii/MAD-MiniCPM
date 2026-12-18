@@ -708,8 +708,25 @@ expert heat, penalties approximate inside a spec round, `--seqs` is 1 by constru
 
 **Steps:**
 
-1. [ ] tower `Option<&Decoder>` + `run_loop` `pub(crate)`; server lib tests green (CPU).
-2. [ ] `mini_worker.rs` (Driver, serve, gen) + `main.rs` branch; `cargo test -p server`
+1. [x] tower `Option<&Decoder>` + `run_loop` `pub(crate)`; server lib tests green (CPU).
+   Done 2026-12-18 (`1f63b1f`): the grid kind refuses `None` ("the qwen3vl grid tower needs
+   the Qwen4 engine's decoder"), the Qwen4 call sites pass `Some(..)`; 61 lib tests green.
+2. [x] `mini_worker.rs` (Driver, serve, gen) + `main.rs` branch; `cargo test -p server`
    and `--release` builds green (CPU).
+   Done 2026-12-18: `mini_worker.rs` + `mini_worker/{driver,job}.rs` (the engine_worker
+   layout; all under the 400-line lint), `mini.rs` (the serving route: `route()` selects
+   the device and dispatches on the `qwen35moe` arch, `serve()` builds the `App` and the
+   tail), `--drafter` in the args whitelist, and the canvas branch in `mmproj::plan` (the
+   SoViT tower keeps its own buffers — the cap is the context, not a scratch budget). The
+   Qwen4-only knobs are refused by name rather than silently ignored. CPU smoke:
+   `--print-config` with model + mmproj + drafter renders the mini config (ctx 4096,
+   cap 4096); `--spec 3` and `--ctx 131072` die with the right messages; 99 server tests
+   green (61 lib + 4 + 32 http + 2); clippy clean on the new files. The lint-lines
+   baseline was rewritten (`--update`): six files were already over the 400-line limit
+   before phase 7 (vit47.rs 956, minicpmv.rs 792, images.rs 490, reference/minicpm.rs
+   471, minicpmv_vit.rs 440, main.rs 445) — bookkeeping, not new code.
 3. [ ] on-card: the user runs the server + the smoke script; text chat first, then the
    canvas image through `/v1/chat/completions`; numbers into this section.
+   `scripts/serve-minicpm.sh` waits for the load (`--preload`), curls `/v1/models`, a
+   greedy text chat (expect " Paris") and a canvas image (a 224² gradient PNG it writes
+   itself), then tails the server log; `SERVE_KEEP=1` leaves it up for manual curl.

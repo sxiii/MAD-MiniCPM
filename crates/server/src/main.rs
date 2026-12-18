@@ -31,6 +31,7 @@
 //! loads the weights after a VRAM budget check unless `--preload` was requested.
 
 mod args;
+mod mini;
 mod mmproj;
 mod ngram;
 
@@ -64,8 +65,10 @@ fn main() {
     let flag = |k: &str| args::options(&a).any(|(key, _)| key == k);
     let parsed = |k: &str, d: &str| arg(k).unwrap_or_else(|| d.to_string());
     let mut opt = Options::serving();
-    if let Some(d) = arg("--device") {
-        gpu::select_device(&d);
+    // --device, then the MiniCPM-V branch (research/01 §13): its own worker on the same HTTP
+    // layer; the Qwen4 option parsing below never sees it
+    if mini::route(&a) {
+        return;
     }
     opt.host_expert_layers = parsed("--host-expert-layers", "0")
         .parse()

@@ -12,6 +12,7 @@ pub mod body;
 pub mod budget;
 pub mod engine_worker;
 pub mod hud;
+pub mod mini_worker;
 pub mod rounds;
 pub mod text;
 pub mod tower;
