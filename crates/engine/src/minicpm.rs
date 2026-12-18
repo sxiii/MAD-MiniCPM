@@ -473,6 +473,19 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             stores.push(st);
         }
 
+        // Zero the recurrent states and the KV cells at construction: Vulkan device memory is
+        // undefined, and a decoder that steps without a first reset() would otherwise start from
+        // garbage (the spec bench hit exactly that: the first sample came back u32::MAX).
+        {
+            let (states, kv, buf) = (states, kv, &arena.buffer);
+            let n_gdn = (N_LAYER as u64) / 4 * 3;
+            let kv_b = (N_LAYER as u64) / 4 * ctx as u64 * 2 * 2 * 256 * 2;
+            gpu.once(|r| {
+                r.fill(buf, states - buf.addr, n_gdn * GdnState::BYTES, 0);
+                r.fill(buf, kv - buf.addr, kv_b, 0);
+            })?;
+        }
+
         let step = gpu.buffer(Heap::Bar, STEP_BYTES)?;
         let rope_scale = (rope_base as f64).powf(-2.0 / 64.0) as f32;
 
