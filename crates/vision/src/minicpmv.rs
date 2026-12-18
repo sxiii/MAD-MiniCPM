@@ -460,6 +460,32 @@ pub fn canvas_pos(plan: &SlicePlan, cfg: &Config47, pos_0: u32) -> (Vec<[u32; 3]
     (pos, t - pos_0)
 }
 
+/// Interleave tower tile embeddings with the suffix rows (`build_suffix` in `mtmd-graph.cpp`):
+/// each tile contributes its `[cells][cfg.proj]` embeddings followed by its `v.tok_embd_sep`
+/// rows. `tiles` are in chunk order (overview first, then the slices row-major), `sep` is the
+/// four learned rows `[4][cfg.proj]`. Returns `[n_tokens][cfg.proj]` where
+/// `n_tokens = Σ(tile cells + suffix rows)`.
+pub fn canvas_rows(
+    cfg: &Config47,
+    tiles: &[Vec<f32>],
+    suffixes: &[Suffix],
+    sep: &[Vec<f32>],
+) -> Vec<f32> {
+    assert!(!tiles.is_empty(), "a canvas has at least the overview");
+    assert_eq!(tiles.len(), suffixes.len(), "one suffix per tile");
+    let p = cfg.proj;
+    let mut out = Vec::new();
+    for (tile, &suffix) in tiles.iter().zip(suffixes) {
+        assert_eq!(tile.len() % p, 0, "tile rows are {} floats", p);
+        out.extend_from_slice(tile);
+        for &r in suffix.rows() {
+            assert_eq!(sep[r as usize].len(), p, "sep row {} width", r);
+            out.extend_from_slice(&sep[r as usize]);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,6 +655,32 @@ mod tests {
             vec![Suffix::OvSlice, Suffix::Slice, Suffix::Slice, Suffix::Last]
         );
         assert_eq!(p.tile_cells(&c), vec![75, 60, 60, 60]); // overview 1400×168 → 25×3
+    }
+
+    #[test]
+    fn canvas_rows_interleave() {
+        let c = cfg();
+        let plan = slice_plan(&c, size(1000, 800));
+        let suffixes = plan.suffixes();
+        // one row per cell, tagged with the tile / sep row index
+        let tiles: Vec<Vec<f32>> = (0..5)
+            .map(|k| vec![k as f32; 63 * 2048])
+            .collect();
+        let sep: Vec<Vec<f32>> = (0..4)
+            .map(|r| vec![100.0 + r as f32; 2048])
+            .collect();
+        let rows = canvas_rows(&c, &tiles, &suffixes, &sep);
+        // 5 tiles × (63 cells + their sep rows): 2+2+3+2+1 = 10 → 325 rows
+        assert_eq!(rows.len(), 325 * 2048);
+        // tile 0, then </image><slice>
+        assert_eq!(&rows[63 * 2048..64 * 2048], &sep[0][..]);
+        assert_eq!(&rows[64 * 2048..65 * 2048], &sep[1][..]);
+        // tile 1 starts at row 65, followed by </slice><slice>
+        assert_eq!(rows[65 * 2048], 1.0);
+        assert_eq!(&rows[128 * 2048..129 * 2048], &sep[2][..]);
+        assert_eq!(&rows[129 * 2048..130 * 2048], &sep[1][..]);
+        // the final `</slice>` ends the canvas
+        assert_eq!(&rows[rows.len() - 2048..], &sep[2][..]);
     }
 
     #[test]
