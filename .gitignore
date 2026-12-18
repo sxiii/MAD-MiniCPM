@@ -1,2 +1,9 @@
-*.gguf
 /target/
+*.gguf
+*.log
+tools/tensor-dump/dflash-dump
+tools/tensor-dump/dspark-dump
+tools/tensor-dump/mtp-dump
+tools/tensor-dump/tensor-dump
+tools/tensor-dump/tensor-dump-vk
+tools/tensor-dump/vision-dump
