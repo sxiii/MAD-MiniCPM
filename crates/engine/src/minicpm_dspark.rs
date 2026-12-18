@@ -925,6 +925,19 @@ impl<'g> DsparkDrafter<'g> {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        // A hard machine hang eats the page cache, so the markers also go to a file that is
+        // fsync'd after every line (`DSPARK_BISECT_LOG`, e.g. ~/dumps/logs/dspark-bisect.log).
+        let bisect_log = std::env::var("DSPARK_BISECT_LOG").ok();
+        let mark = |name: &str| {
+            eprintln!("  bisect: {name}");
+            if let Some(p) = &bisect_log {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                    let _ = writeln!(f, "{name}");
+                    let _ = f.sync_all();
+                }
+            }
+        };
         match bisect {
             0 => {
                 let mut r = self.gpu.record(self.timed)?;
@@ -933,7 +946,7 @@ impl<'g> DsparkDrafter<'g> {
             }
             1 => {
                 for (name, stage) in [("layers", 0u32), ("head", 1), ("markov", 2), ("conf", 3)] {
-                    eprintln!("  bisect: {name}");
+                    mark(name);
                     let mut r = self.gpu.record(self.timed)?;
                     match stage {
                         0 => {
@@ -956,27 +969,27 @@ impl<'g> DsparkDrafter<'g> {
             }
             _ => {
                 for il in 0..NL as usize {
-                    eprintln!("  bisect: layer {il}");
+                    mark(&format!("layer {il}"));
                     let mut r = self.gpu.record(self.timed)?;
                     self.draft_seed_into(&mut r);
                     self.draft_layer_into(&mut r, il, pos0, nctx);
                     self.gpu.run(&r.finish()?)?;
                 }
-                eprintln!("  bisect: head");
+                mark("head");
                 let mut r = self.gpu.record(self.timed)?;
                 self.draft_head_into(&mut r);
                 self.gpu.run(&r.finish()?)?;
-                eprintln!("  bisect: markov init");
+                mark("markov init");
                 let mut r = self.gpu.record(self.timed)?;
                 self.draft_markov_init_into(&mut r, anchor);
                 self.gpu.run(&r.finish()?)?;
                 for i in 0..BLOCK {
-                    eprintln!("  bisect: markov slot {i}");
+                    mark(&format!("markov slot {i}"));
                     let mut r = self.gpu.record(self.timed)?;
                     self.draft_markov_slot_into(&mut r, i);
                     self.gpu.run(&r.finish()?)?;
                 }
-                eprintln!("  bisect: conf");
+                mark("conf");
                 let mut r = self.gpu.record(self.timed)?;
                 self.draft_conf_into(&mut r);
                 self.gpu.run(&r.finish()?)?;

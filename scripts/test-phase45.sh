@@ -133,7 +133,8 @@ if [ "${SKIP_DSPARK:-0}" != 1 ]; then
     # DSPARK_BISECT=1 runs the draft as four separate command buffers (layers / head / markov /
     # conf) — identical results, but the last "bisect:" line before the fault names the stage.
     # AMD_ENGINE_TRACE=1 additionally logs every dispatch and buffer VA to the same log.
-    AMD_ENGINE_TRACE=1 DSPARK_BISECT=1 cargo test -p engine --release --test minicpm_dspark -- --ignored --nocapture --test-threads=1 \
+    AMD_ENGINE_TRACE=1 DSPARK_BISECT=1 DSPARK_BISECT_LOG="$DUMPS/logs/dspark-bisect.log" \
+        cargo test -p engine --release --test minicpm_dspark -- --ignored --nocapture --test-threads=1 \
         2>&1 | tee "$DUMPS/logs/dspark-trace.log" | tail -25
     sync
 fi
