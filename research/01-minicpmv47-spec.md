@@ -604,6 +604,14 @@ and embedding rows. The good news from the code:
    (`minicpmv_canvas_bench`) — a leaking neighbour (panic paths free nothing)
    must not OOM the 17.4 GiB loads — and each `bench()` run destroys its
    decoder and drafter before the next.
+   On-card 2026-12-18 (second pass): section 1 KL 2.06e-1, top-1 198/198 ✓;
+   identity positions moved the KL to 4.93e-1 — the table reaches the decode,
+   but a noise image makes the prediction degenerate, so section 2 now also
+   runs the oracle at identity positions: the identity GPU must match the
+   identity oracle within the noise (< 0.5) and stay strictly farther from the
+   correct oracle than the correct run is (> 1.5×). Bench: text-only 304.5
+   tok/s at 92% acceptance, canvas 254.9 tok/s at 71% — the drafter's
+   acceptance survives the image context (step 5's question answered).
 5. [~] **dspark + bench with an image** (the drafter's taps see image cells;
    check acceptance does not collapse), then serving on the MiniCPM worker.
    Bench done 2026-12-18: `canvas_spec_bench` in `minicpmv_vit_llm.rs` runs

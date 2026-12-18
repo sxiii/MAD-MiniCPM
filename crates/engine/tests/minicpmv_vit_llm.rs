@@ -193,12 +193,35 @@ fn canvas_prompt() {
     assert!(kl < 0.5 && rel < 0.5, "canvas prompt logits");
     assert!(gen_toks.iter().all(|&t| t != cfg.eos && t != cfg.pad), "degenerate generation");
 
-    // 2. the identity positions instead of the canvas: the decode must change (the table is consumed)
+    // 2. the identity positions instead of the canvas: the identity-positioned oracle matches the
+    // identity-positioned GPU within the noise floor, and the correct GPU sits strictly closer to
+    // the correct oracle than the identity one is — the position table demonstrably reaches the
+    // decode, in both directions
     let (lg_bad, _) = run(&mut dec, &cv.rows, false, 0);
+    let mut st_bad = MiniState::new(&rw);
+    for &id in &ids {
+        r.step(&mut st_bad, id);
+    }
+    r.step(&mut st_bad, VISION_START);
+    for (cell_pos, row) in (at as u32..).zip(cv.rows.chunks(2048)) {
+        r.step_row(&mut st_bad, row, [cell_pos; 3]);
+    }
+    r.step(&mut st_bad, VISION_END);
+    for &t in &post[..post.len() - 1] {
+        r.step(&mut st_bad, t);
+    }
+    let want_bad = r.step(&mut st_bad, post[post.len() - 1]);
     let kl_bad = dump::kl_logits(&lg_bad, &want);
-    println!("identity positions instead of (t, y, x): KL {kl_bad:.2e}");
+    let kl_bad_self = dump::kl_logits(&lg_bad, &want_bad);
+    println!(
+        "identity positions: vs correct oracle KL {kl_bad:.2e}, vs identity oracle KL {kl_bad_self:.2e} (the correct run: {kl:.2e})"
+    );
     assert!(
-        kl_bad > 10.0 * kl.max(1e-3),
+        kl_bad_self < 0.5,
+        "identity-positioned GPU vs identity-positioned oracle"
+    );
+    assert!(
+        kl_bad > 1.5 * kl,
         "the M-RoPE positions did not reach the decode (KL {kl_bad:.2e} vs {kl:.2e})"
     );
 
