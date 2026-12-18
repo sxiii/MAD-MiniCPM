@@ -503,14 +503,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         // MROPE specialization of `attn_prep` reads it for every sequence, image cells overwrite their
         // rows through `set_positions` before they are decoded.
         let mut mpos = gpu.buffer(Heap::Bar, ctx as u64 * 16)?;
-        {
-            // SAFETY: the buffer is freshly allocated and nothing runs yet
-            for (cell, w) in unsafe { mpos.bytes_mut() }.chunks_exact_mut(16).enumerate() {
-                for a in 0..4 {
-                    w[4 * a..4 * a + 4].copy_from_slice(&(cell as u32).to_le_bytes());
-                }
-            }
-        }
+        Self::fill_identity(&mut mpos, ctx);
 
         let d = MiniCpmDecoder {
             gpu,
@@ -581,7 +574,8 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         self.arena.buffer.addr
     }
 
-    /// Zeroes the recurrent and KV state (an empty sequence) and records the step.
+    /// Zeroes the recurrent and KV state (an empty sequence) and records the step. The M-RoPE
+    /// table goes back to the text identity: a fresh sequence starts as text.
     pub fn reset(&mut self) -> Result<()> {
         let n_gdn = (N_LAYER as u64) / 4 * 3;
         let kv_b = (N_LAYER as u64) / 4 * self.ctx as u64 * 2 * 2 * 256 * 2;
@@ -590,10 +584,23 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             r.fill(buf, states - buf.addr, n_gdn * GdnState::BYTES, 0);
             r.fill(buf, kv - buf.addr, kv_b, 0);
         })?;
+        // SAFETY: the GPU is idle between the decoder's calls
+        Self::fill_identity(&mut self.mpos, self.ctx);
         self.cmd = None;
         self.commit = 0;
         self.awaiting = 0;
         self.record()
+    }
+
+    /// Fills the M-RoPE table with the text identity `(cell, cell, cell, –)` per cell.
+    fn fill_identity(mpos: &mut Buffer, ctx: u32) {
+        // SAFETY: the caller holds the only access (construction or between steps)
+        for (cell, w) in unsafe { mpos.bytes_mut() }.chunks_exact_mut(16).enumerate() {
+            for a in 0..4 {
+                w[4 * a..4 * a + 4].copy_from_slice(&(cell as u32).to_le_bytes());
+            }
+        }
+        assert_eq!(ctx as usize * 16, mpos.size as usize);
     }
 
     fn record(&mut self) -> Result<()> {

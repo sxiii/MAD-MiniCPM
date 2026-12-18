@@ -582,10 +582,19 @@ and embedding rows. The good news from the code:
    interleaved `m % 3` sections the GPU `rope_table3` uses (research/00 §6.2).
    CPU gates green: new `row_identity` smoke test (external row + identity
    position is bit for bit `step`), golden `minicpm_parity` unchanged.
-4. [ ] **Integration test**: rewrite `minicpmv_vit_llm` on this engine —
+4. [x] **Integration test**: rewrite `minicpmv_vit_llm` on this engine —
    224² image → SoViT tower (GPU or reference) → `assemble` → prompt with
    `VISION_START`/cells/`VISION_END` → stable decode; positions per
-   `canvas_pos`.
+   `canvas_pos`. Done 2026-12-18, rewritten on `MiniCpmDecoder`/`MiniCpmSpec`
+   (the old file targeted the qwen4 spec machine — §11.1). Four sections:
+   (1) oracle rows at `canvas_pos` positions vs the fp32 `MiniRef::step_row`
+   oracle — KL < 0.1, rel-L2 < 5e-2; (2) the identity positions instead of
+   `(t, y, x)` must change the decode (proves the step 1 table is consumed);
+   (3) the GPU `Vit47` tower's rows decode to the same tokens; (4) the
+   `MiniCpmSpec::prompt_cells` path produces the same tokens through the
+   speculation driver (skipped without the DSpark GGUF), printing acceptance.
+   `MiniCpmDecoder::reset()` now also restores the M-RoPE table to the text
+   identity, so a fresh sequence never inherits a previous canvas's rows.
 5. [ ] **dspark + bench with an image** (the drafter's taps see image cells;
    check acceptance does not collapse), then serving on the MiniCPM worker.
 
