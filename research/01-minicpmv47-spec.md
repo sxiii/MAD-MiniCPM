@@ -978,3 +978,59 @@ acceptance — the ladder is stable but settles one rung kinder than the raw num
 Tuning knobs remain (`MID_MIN`, `WIDE_MIN`, `EMA_DECAY`) and a width histogram in the stats would
 isolate the choice, but against item 9's measured 174-vs-223 aggregate headroom this is
 closed as a small win, not worth more on-card time.
+
+## 18. Item 9 — batching (plan)
+
+**The headroom** (§14): two concurrent requests aggregate 174 tok/s, *below* the 223 single-stream
+median — the worker (`mini_worker.rs serve_jobs`) takes one command and runs `gen_one` to
+completion, so the second request waits. Batching K sequences into one forward reads the weights
+once for K streams instead of K times; at 291 tok/s single stream the card is at roughly half its
+bandwidth budget for the ~1.7 GB/token of active weights, so K=2..4 has real room.
+
+**What already exists — more than expected**:
+
+- `gdn/record.rs::record_window_seqs` (TODO MA1, from the Qwen4 seqs work) is exactly the
+  multi-sequence GDN pattern: the dense projections (qkvz, ba, out) are one batched mat-vec over
+  *all* columns of all sequences (weights read once), while conv/delta/norm/store-copy run per
+  sequence on its column range `c0..c0+cols` with its own state block, commit store and step
+  header. `record_window` is the one-sequence special case. The kernels need no changes for
+  batching — the per-sequence dispatches touch disjoint memory.
+- `minicpm.rs::record_attn_win` takes ONE `kc` for all columns (column c reads cells `0..=pos0+c`
+  of the same sequence). Batching needs per-sequence KV: the fix mirrors the GDN path — keep the
+  q/k/v/out projections batched over all K columns, and dispatch prep/dense/combine *per sequence*
+  on its column range with its own `kc` (`grid [nch, 2*cols_s, 1]`, `part` scratch offset per
+  sequence). No kernel-body changes; only the recording loop.
+- MoE `record_parts` is generic at 1..=4 columns; K sequences × 1 column = K columns fits K ≤ 4
+  (routed slots multiply on the slots axis, not expert_cols — the §16 grouping code at d514d9b is
+  the reference if K > 4 ever matters).
+- The sampler already dispatches per column; per-sequence penalty history and RNG are host-side.
+
+**The design**:
+
+1. *Arena*: stride the GDN states, commit stores, step headers and the target KV by sequence
+   (K × ~63 MB GDN + K × ctx KV — cheap). The drafter's kc/vc arenas likewise (phase 2).
+2. *Engine*: a `window_seqs(&[SeqWindow])` on `MiniCpmDecoder` — dense projections batched over
+   Σcols columns, then per-sequence GDN via the existing `record_window_seqs`, per-sequence attn
+   (new recording loop, §above), MoE over all columns. Per-sequence `pos`, `commit`, tokens,
+   embed rows in the step buffer (the step header is already per-sequence in MA1's layout).
+3. *Drafter (phase 2, not in the MVP)*: K sequences each run `draft_run_n` — sequential drafts are
+   small (5 layers, 424 MB) but add per-round latency; the MVP batches PLAIN decode steps only
+   (speculation off in a batch, or spec for one sequence at a time). Measure the plain-batch
+   aggregate first: K × (per-stream plain tok/s at batched cost) vs the spec single stream.
+4. *Scheduler*: `serve_jobs` drains the channel without blocking while jobs are resident (up to
+   K_MAX = 4), runs one interleaved round per pass, delivers each sequence's tokens to its own
+   sink, retires finished sequences (eog/stop/length/cancel) and admits the next. Prompt prefill
+   stays per-sequence on arrival (prefill is compute-bound, batching gains little there).
+5. *Prefix cache*: batch mode skips snapshot A/B (single-sequence only) — the cache stays a
+   single-stream optimization.
+
+**Staged delivery** (each stage builds, tests, lints CPU-side; one on-card measurement at the end):
+9a arena + per-sequence attention recording + `window_seqs` engine path with unit tests on the
+recording arithmetic; 9b the multi-job scheduler and plain-decode batched loop; 9c on-card
+concurrent-mode measurement (target: aggregate > 223, the §14 number this inverts); 9d (later,
+optional) batched drafter and K > 4.
+
+**Risks**: the per-sequence attn dispatches add K× small dispatches per round (dispatch overhead
+at ~µs each is acceptable at K ≤ 4); ragged sequence lengths inside one window (per-sequence
+`cols` is already the MA1 contract); sampler parity (a batched column must sample bit-identically
+to its single-stream self — the per-column sampler dispatch already guarantees this).
