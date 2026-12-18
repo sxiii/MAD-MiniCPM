@@ -1,6 +1,7 @@
 //! DSpark speculation rounds for MiniCPM-V 4.7 (phase 4): the drafter proposes, the trunk verifies a
-//! window of `[anchor, p1..p3]`, the accepted prefix commits and its feature taps feed the next
-//! round's inject.
+//! window of `[anchor, p1..p(cols-1)]`, the accepted prefix commits and its feature taps feed the
+//! next round's inject. The width `cols` adapts to the drafter's acceptance (item 7, see
+//! [`MiniCpmSpec::window_width`]); the diagram shows the full [`WIN_COLS`] window.
 //!
 //! ```text
 //! round:  proposals = drafter.draft(anchor, pos0)               (15, greedy Markov chain)
@@ -26,6 +27,23 @@ use crate::sample::{SampleOut, SampleParams};
 use gpu::Result;
 use std::time::Instant;
 
+// Item 7 (adaptive window width): a running estimate of the accepted-draft fraction picks the
+// window width for the next round. The full [`WIN_COLS`] window verifies and drafts `WIN_COLS - 1`
+// proposals; a wide window only pays while those proposals keep matching — on the creative prompts
+// (acceptance near a third) the extra draft steps and verify columns cost more than the tokens they
+// carry, so the window narrows. The estimate is an EMA over each round's accepted/drafted; it is
+// width-independent enough to settle (the accept rule keeps the output the greedy reference at any
+// width, so a different width never changes what is produced, only how many rounds it takes).
+/// Weight of the previous estimate in the EMA.
+const EMA_DECAY: f32 = 0.7;
+/// At or above this acceptance the full window runs.
+const WIDE_MIN: f32 = 0.55;
+/// At or above this acceptance the window runs one column narrower; below, the narrowest.
+const MID_MIN: f32 = 0.35;
+/// The estimate a fresh engine starts with (maps to the full window — today's behaviour until the
+/// acceptance proves otherwise).
+const EMA_START: f32 = 0.6;
+
 /// Outcome of one round.
 #[derive(Clone, Debug)]
 pub struct RoundOut {
@@ -33,8 +51,8 @@ pub struct RoundOut {
     pub taken: Vec<u32>,
     /// Drafts the trunk confirmed (sample equal to the draft).
     pub confirmed: usize,
-    /// The drafter's output. The fast path only fills the first `WIN_COLS - 1` proposals — the
-    /// tail and all confidences are zero (a full chain is [`DsparkDrafter::draft_run`]).
+    /// The drafter's output. The fast path only fills the first `cols - 1` proposals — the tail
+    /// and all confidences are zero (a full chain is [`DsparkDrafter::draft_run`]).
     pub draft: DsparkOut,
     /// Wall seconds of the draft, the window and the whole round.
     pub draft_s: f64,
@@ -72,6 +90,9 @@ pub struct MiniCpmSpec<'g, 'm> {
     pub stats: SpecStats,
     /// End-of-generation tokens (the server's stop set; empty = only the decoder's own eos/pad).
     pub eog: Vec<u32>,
+    /// Running accepted-draft estimate driving [`Self::window_width`] (item 7); persists across
+    /// requests so the width follows the recent prompt mix.
+    acc_ema: f32,
 }
 
 impl<'g, 'm> MiniCpmSpec<'g, 'm> {
@@ -85,6 +106,19 @@ impl<'g, 'm> MiniCpmSpec<'g, 'm> {
             drafter,
             stats: SpecStats::default(),
             eog,
+            acc_ema: EMA_START,
+        }
+    }
+
+    /// The window width for the next round (item 7): full while the acceptance stays high, one
+    /// column narrower in the middle band, narrowest when the drafter's proposals mostly miss.
+    fn window_width(&self) -> u32 {
+        if self.acc_ema >= WIDE_MIN {
+            WIN_COLS
+        } else if self.acc_ema >= MID_MIN {
+            WIN_COLS - 1
+        } else {
+            WIN_COLS - 2
         }
     }
 
@@ -128,8 +162,9 @@ impl<'g, 'm> MiniCpmSpec<'g, 'm> {
         Ok(())
     }
 
-    /// One speculation round: draft, verify `[anchor, p1..p3]`, accept, inject the accepted taps.
-    /// Returns the round's outcome; `anchor` sits at `pos0` (the sequence's next position).
+    /// One speculation round: draft, verify `[anchor, p1..p(cols-1)]`, accept, inject the accepted
+    /// taps. Returns the round's outcome; `anchor` sits at `pos0` (the sequence's next position).
+    /// The width `cols` follows [`Self::window_width`] (item 7).
     pub fn round(
         &mut self,
         anchor: u32,
@@ -138,27 +173,30 @@ impl<'g, 'm> MiniCpmSpec<'g, 'm> {
         nctx: u32,
     ) -> Result<RoundOut> {
         let t_round = Instant::now();
-        // draft: only the proposals the window verifies (WIN_COLS-1 = 3); the remaining Markov
-        // slots and the conf head would be full-vocab mat-vecs nothing consumes (~4 ms a round)
+        let cols = self.window_width() as usize;
+        // draft: only the proposals the window verifies (cols-1); the remaining Markov slots and
+        // the conf head would be full-vocab mat-vecs nothing consumes (~4 ms a round)
         let t = Instant::now();
         let draft = self
             .drafter
-            .draft_run_n(anchor, pos0, nctx, (WIN_COLS - 1) as u32)?;
+            .draft_run_n(anchor, pos0, nctx, (cols - 1) as u32)?;
         let draft_s = t.elapsed().as_secs_f64();
-        // window [anchor, p1, p2, p3]
-        let toks = [anchor, draft.proposals[0], draft.proposals[1], draft.proposals[2]];
+        // window [anchor, p1 .. p(cols-1)]
+        let mut toks = Vec::with_capacity(cols);
+        toks.push(anchor);
+        toks.extend_from_slice(&draft.proposals[..cols - 1]);
         let t = Instant::now();
         let outs: Vec<SampleOut> = self.dec.window(&toks, pos0, prm)?;
         let window_s = t.elapsed().as_secs_f64();
         // the accept rule (llama.cpp's greedy-draft rule): column i's sample must equal draft i+1
         let samples: Vec<u32> = outs.iter().map(|o| o.token).collect();
-        let mut taken = Vec::with_capacity(WIN_COLS as usize);
+        let mut taken = Vec::with_capacity(cols);
         let mut confirmed = 0usize;
-        for i in 0..WIN_COLS as usize {
+        for i in 0..cols {
             taken.push(samples[i]);
-            // the last column verifies no draft — its sample is the bonus token after p3, so it
-            // always joins the sequence (toks[i + 1] would be out of bounds there)
-            if i + 1 == WIN_COLS as usize {
+            // the last column verifies no draft — its sample is the bonus token after the last
+            // proposal, so it always joins the sequence (toks[i + 1] is out of bounds there)
+            if i + 1 == cols {
                 confirmed = i + 1;
                 break;
             }
@@ -184,11 +222,14 @@ impl<'g, 'm> MiniCpmSpec<'g, 'm> {
         self.stats.inject_s += t.elapsed().as_secs_f64();
         // stats
         self.stats.rounds += 1;
-        self.stats.drafted += WIN_COLS as u64 - 1;
-        self.stats.accepted += n_cols as u64 - 1;
-        for i in 0..confirmed.min(WIN_COLS as usize - 1) {
+        self.stats.drafted += (cols - 1) as u64;
+        self.stats.accepted += (n_cols - 1) as u64;
+        for i in 0..confirmed.min(cols - 1) {
             self.stats.confirmed_at[i] += 1;
         }
+        // fold this round's accepted fraction into the estimate that picks the next width
+        let round_acc = (n_cols - 1) as f32 / (cols - 1) as f32;
+        self.acc_ema = EMA_DECAY * self.acc_ema + (1.0 - EMA_DECAY) * round_acc;
         self.stats.draft_s += draft_s;
         self.stats.window_s += window_s;
         Ok(RoundOut {
