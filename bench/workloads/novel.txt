@@ -1,0 +1,7 @@
+Implement a thread-safe LRU cache with per-entry TTL in Python using only the standard library.
+Requirements:
+- class TTLCache(maxsize: int, default_ttl: float) with get(key, default=None), set(key, value, ttl=None), delete(key), __len__ and __contains__
+- O(1) get/set using collections.OrderedDict; expired entries are evicted lazily on access and eagerly by a purge() method
+- a threading.Lock guards all state; document why a RLock is or isn't needed
+- a small pytest suite covering eviction order, TTL expiry (use monkeypatched time.monotonic), and thread safety
+Return the complete module and the test file.

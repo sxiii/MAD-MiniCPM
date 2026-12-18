@@ -1,0 +1,12 @@
+Write a comprehensive technical report, in flowing prose, on the engineering trade-offs of running large language models locally on consumer GPUs.
+
+Cover, in this order and with substantial depth on each:
+
+1. Why decoding is memory-bandwidth-bound rather than compute-bound, and what that means for how quantization affects tokens per second.
+2. The difference between K-quants and i-quants: how each stores weights, why one can be smaller on disk yet slower to run, and when to prefer each.
+3. How the KV cache scales with context length, why hybrid architectures that mix recurrent-state layers with attention layers change that scaling, and what that implies for choosing a context size.
+4. Speculative decoding: the draft-and-verify loop, why it is output-lossless, why acceptance rate rather than draft speed dominates the achievable speedup, and how draft depth interacts with acceptance.
+5. The practical VRAM budget on a 24 GB card: weights, KV cache, compute buffers, and the desktop compositor competing for the same memory, plus what happens when the total exceeds capacity.
+6. Why vendor benchmark claims measured on datacenter hardware at very long context rarely transfer to consumer cards, and how a reader should design their own measurements instead.
+
+Write it as continuous explanatory prose with section headings. Explain mechanisms rather than listing bullet points. Assume a technically literate reader who is new to local inference. Aim for depth and completeness over brevity.

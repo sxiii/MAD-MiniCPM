@@ -1,0 +1,13 @@
+[package]
+name = "tokenizer"
+description = "Byte-level BPE tokenizer with the qwen4 pre-tokenizer, identical to llama.cpp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gguf = { path = "../gguf" }
+
+[lints]
+workspace = true

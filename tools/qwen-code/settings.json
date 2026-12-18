@@ -1,0 +1,38 @@
+{
+  "$version": 4,
+  "security": {
+    "auth": {
+      "selectedType": "openai"
+    }
+  },
+  "model": {
+    "name": "qwen4-35b-amd-engine"
+  },
+  "modelProviders": {
+    "openai": [
+      {
+        "id": "qwen4-35b-amd-engine",
+        "name": "Qwen4 35B-A3B (AMD-Engine, local)",
+        "baseUrl": "http://127.0.0.1:8080/v1",
+        "envKey": "AMD_ENGINE_API_KEY",
+        "capabilities": {
+          "reasoning": {
+            "profile": "qwen-chat-template"
+          },
+          "vision": true
+        },
+        "generationConfig": {
+          "contextWindowSize": 131072,
+          "timeout": 600000,
+          "streamIdleTimeoutMs": 600000,
+          "maxRetries": 1,
+          "retryInitialDelayMs": 2000,
+          "retryMaxDelayMs": 10000,
+          "modalities": {
+            "image": true
+          }
+        }
+      }
+    ]
+  }
+}

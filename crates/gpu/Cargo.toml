@@ -1,0 +1,20 @@
+[package]
+name = "gpu"
+description = "Vulkan compute layer for RDNA3 Radeon cards (developed on the RX 7900 XTX): device, heaps and arenas, staging, BDA kernels, recorder with timestamps"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# For CPU-quota-limited hosts. The normal XTX build keeps the polling loop.
+blocking-wait = []
+
+[dependencies]
+ash = "0.38"
+
+[dev-dependencies]
+benchrun = { path = "../benchrun" }
+
+[lints]
+workspace = true

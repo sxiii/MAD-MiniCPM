@@ -1,0 +1,14 @@
+# Saves amdgpu driver dumps to bench/results/devcoredump/ (tools/devcoredump-saver.sh).
+#   sudo systemctl enable --now /home/user/AMD-Engine/tools/devcoredump-saver.service
+#   sudo systemctl disable --now devcoredump-saver        (to remove)
+# Runs as root from a file the user can edit: fine on this single-user machine, not elsewhere.
+[Unit]
+Description=Save amdgpu device coredumps (AMD-Engine)
+
+[Service]
+ExecStart=/home/user/AMD-Engine/tools/devcoredump-saver.sh /home/user/AMD-Engine/bench/results/devcoredump user:user
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

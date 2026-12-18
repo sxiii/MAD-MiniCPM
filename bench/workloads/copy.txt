@@ -1,0 +1,169 @@
+Below is a Python module. Add precise type hints (PEP 484/585 style) to every function and method, and a one-line docstring to each one that lacks it. Do not change any behavior, names, or ordering. Return the complete updated file in a single code block.
+
+```python
+import csv
+import json
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+
+@dataclass
+class Product:
+    sku: str
+    name: str
+    unit_price: float
+    stock: int = 0
+    tags: list = field(default_factory=list)
+
+
+@dataclass
+class OrderLine:
+    sku: str
+    quantity: int
+    unit_price: float
+
+    def total(self):
+        return self.quantity * self.unit_price
+
+
+@dataclass
+class Order:
+    order_id: str
+    customer: str
+    created: datetime
+    lines: list = field(default_factory=list)
+    shipped: bool = False
+
+    def total(self):
+        return sum(line.total() for line in self.lines)
+
+    def add_line(self, sku, quantity, unit_price):
+        for line in self.lines:
+            if line.sku == sku:
+                line.quantity += quantity
+                return line
+        line = OrderLine(sku, quantity, unit_price)
+        self.lines.append(line)
+        return line
+
+
+class Inventory:
+    def __init__(self):
+        self._products = {}
+        self._orders = {}
+        self._reserved = defaultdict(int)
+
+    def add_product(self, product):
+        if product.sku in self._products:
+            raise ValueError(f"duplicate sku {product.sku}")
+        self._products[product.sku] = product
+
+    def get(self, sku):
+        return self._products.get(sku)
+
+    def available(self, sku):
+        product = self._products[sku]
+        return product.stock - self._reserved[sku]
+
+    def restock(self, sku, quantity):
+        if quantity <= 0:
+            raise ValueError("quantity must be positive")
+        self._products[sku].stock += quantity
+
+    def create_order(self, order_id, customer, items):
+        if order_id in self._orders:
+            raise ValueError(f"duplicate order {order_id}")
+        order = Order(order_id, customer, datetime.now())
+        for sku, quantity in items:
+            if self.available(sku) < quantity:
+                raise RuntimeError(f"insufficient stock for {sku}")
+            product = self._products[sku]
+            order.add_line(sku, quantity, product.unit_price)
+            self._reserved[sku] += quantity
+        self._orders[order_id] = order
+        return order
+
+    def ship(self, order_id):
+        order = self._orders[order_id]
+        if order.shipped:
+            return False
+        for line in order.lines:
+            self._products[line.sku].stock -= line.quantity
+            self._reserved[line.sku] -= line.quantity
+        order.shipped = True
+        return True
+
+    def cancel(self, order_id):
+        order = self._orders.pop(order_id)
+        if not order.shipped:
+            for line in order.lines:
+                self._reserved[line.sku] -= line.quantity
+        return order
+
+    def low_stock(self, threshold=5):
+        return [p for p in self._products.values() if self.available(p.sku) <= threshold]
+
+    def revenue(self, since=None):
+        total = 0.0
+        for order in self._orders.values():
+            if not order.shipped:
+                continue
+            if since is not None and order.created.date() < since:
+                continue
+            total += order.total()
+        return total
+
+    def orders_by_customer(self):
+        grouped = defaultdict(list)
+        for order in self._orders.values():
+            grouped[order.customer].append(order)
+        return dict(grouped)
+
+    def export_csv(self, path):
+        path = Path(path)
+        with path.open("w", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["sku", "name", "unit_price", "stock", "reserved", "tags"])
+            for p in self._products.values():
+                writer.writerow([p.sku, p.name, p.unit_price, p.stock, self._reserved[p.sku], "|".join(p.tags)])
+
+    def export_json(self, path):
+        payload = {
+            "generated": datetime.now().isoformat(),
+            "products": [vars(p) for p in self._products.values()],
+            "orders": [
+                {
+                    "order_id": o.order_id,
+                    "customer": o.customer,
+                    "created": o.created.isoformat(),
+                    "shipped": o.shipped,
+                    "lines": [vars(l) for l in o.lines],
+                }
+                for o in self._orders.values()
+            ],
+        }
+        Path(path).write_text(json.dumps(payload, indent=2))
+
+
+def load_products(path):
+    inventory = Inventory()
+    with Path(path).open(newline="") as fh:
+        for row in csv.DictReader(fh):
+            inventory.add_product(
+                Product(
+                    sku=row["sku"],
+                    name=row["name"],
+                    unit_price=float(row["unit_price"]),
+                    stock=int(row.get("stock", 0)),
+                    tags=[t for t in row.get("tags", "").split("|") if t],
+                )
+            )
+    return inventory
+
+
+def stale_orders(inventory, days=30):
+    cutoff = datetime.now() - timedelta(days=days)
+    return [o for o in inventory._orders.values() if not o.shipped and o.created < cutoff]
+```

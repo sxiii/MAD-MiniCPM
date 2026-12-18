@@ -1,0 +1,12 @@
+Below is a fragment of release notes in several languages. Each line describes a component and gives its identifier in parentheses. Write your own release note: one sentence per component, in the language of that identifier, using the identifier exactly as written and in the same order. Do not translate, re-case or re-spell the identifiers. Then finish with a line VERIFICATION: followed by the eight identifiers, one per line, exactly as written above.
+
+- the quantized model (模型): shipped as the default download.
+- the quantization pass (양자화): now running on the 7900 XTX.
+- the packing of the weights (квантование): into the engine's own layout.
+- the accuracy check (Genauigkeit): against the CPU reference.
+- the model card and its numbers (نموذج): published with every release.
+- the tuned GEMM path (βελτιστοποίηση): for the 7900 XTX.
+- the engine's mascot (🦈): shown on the splash screen.
+- the sampler's warmup decay constant (θ₁): the first of two constants.
+
+Write the note now.

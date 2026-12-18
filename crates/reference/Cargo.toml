@@ -1,0 +1,20 @@
+[package]
+name = "reference"
+description = "CPU reference forward pass of Qwen4-35B-A3B in plain fp32 (the oracle for the GPU kernels)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gguf = { path = "../gguf" }
+quant = { path = "../quant" }
+model = { path = "../model" }
+vision = { path = "../vision" }
+rayon = "1"
+
+[dev-dependencies]
+tokenizer = { path = "../tokenizer" }
+
+[lints]
+workspace = true

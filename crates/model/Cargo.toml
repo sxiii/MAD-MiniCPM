@@ -1,0 +1,17 @@
+[package]
+name = "model"
+description = "Qwen4-35B-A3B (qwen4exp) hyperparameters and typed per-layer tensor views over the GGUF"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gguf = { path = "../gguf" }
+quant = { path = "../quant" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tokenizer = { path = "../tokenizer" }

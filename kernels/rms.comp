@@ -1,0 +1,31 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Plain RMS norm over 2048-wide rows (MiniCPM-V 4.7 / qwen35moe, TODO M1):
+//   y[col] = x[col] / sqrt(mean(x[col]^2) + eps) · w   (w = 0: no weight, ones).
+// One workgroup of 1024 threads per column (each thread two values), 32 subgroups; grid = [1, cols, 1].
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf x;    // f32[cols * 2048]
+    F32Buf w;    // f32[2048], or 0 = ones
+    F32Buf y;    // out f32[cols * 2048]
+    float eps;
+    uint pad;
+} p;
+shared float red[32];
+void main() {
+    uint col = gl_WorkGroupID.y;
+    uint i = gl_LocalInvocationIndex;
+    float v0 = p.x.v[2048u * col + i];
+    float v1 = p.x.v[2048u * col + 1024u + i];
+    float ss = subgroupAdd(v0 * v0 + v1 * v1);
+    if (subgroupElect()) red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint g = 0u; g < 32u; g++) tot += red[g];
+    float sc = 1.0 / sqrt(tot / 2048.0 + p.eps);
+    float w0 = uint64_t(p.w) != 0ul ? p.w.v[i] : 1.0;
+    float w1 = uint64_t(p.w) != 0ul ? p.w.v[1024u + i] : 1.0;
+    p.y.v[2048u * col + i] = v0 * sc * w0;
+    p.y.v[2048u * col + 1024u + i] = v1 * sc * w1;
+}

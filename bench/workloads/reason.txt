@@ -1,0 +1,19 @@
+Five servers (A, B, C, D, E) each run exactly one model, each quantized differently, and each is benchmarked on one workload. Work out the complete assignment from the constraints below, then verify your answer against every constraint.
+
+Models: Qwen, Llama, Mistral, Gemma, Phi
+Quants: Q2, Q3, Q4, Q5, Q6
+Workloads: chat, code, summarize, translate, embed
+
+Constraints:
+1. The server running Qwen has a strictly higher quant number than the one running Mistral, and they are not adjacent in the A-E ordering.
+2. C is benchmarked on translate, and does not run Gemma or Phi.
+3. The Q2 server sits immediately to the left of the server doing embed.
+4. A runs a lower quant than B, and B runs a lower quant than the server doing code.
+5. Neither D nor E does chat.
+6. The server running Llama does summarize, and is somewhere to the right of the Q4 server.
+7. Phi is not on Q3 and not on Q6.
+8. The server doing code is immediately adjacent to the server running Gemma.
+9. E does not run Qwen, and the Q6 server is not at either end of the ordering.
+10. The server doing chat runs a quant exactly two levels below the server doing embed.
+
+Show your full reasoning step by step: state which constraint you apply at each step, what it eliminates, and why. When you reach a candidate solution, re-check it against all ten constraints one at a time and state explicitly whether each holds. If you find a contradiction, backtrack and explain where the earlier deduction went wrong. Finish with a clean summary table of server, model, quant, and workload.

@@ -1,0 +1,21 @@
+[package]
+name = "cli"
+build = "../build-version.rs"
+description = "Developer CLI: inspect the model, tokenize, render chat requests"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "amd-engine"
+path = "src/main.rs"
+
+[dependencies]
+model = { path = "../model" }
+tokenizer = { path = "../tokenizer" }
+template = { path = "../template" }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints]
+workspace = true

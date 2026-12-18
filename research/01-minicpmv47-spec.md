@@ -1,0 +1,315 @@
+# MiniCPM-V 4.7 35B A3B — engine spec (target: MAD-Engine port, RX 7900 XTX)
+
+Derived from: local GGUF headers (`gguf_dump.py`), `config.json` (HF), and
+`/home/sn/ai-models/llama.cpp/src/models/qwen35moe.cpp` + `delta-net-base.cpp`
+(the reference forward pass). Executed checks are marked **[X]**; everything
+else must be re-verified against a CPU reference before trusting it.
+
+## 0. Files on disk (this repo root)
+
+| File | GGUF arch | Size | Notes |
+|---|---|---|---|
+| `MiniCPM-V-4_7-35B-A3B-IQ4_XS.gguf` | `qwen35moe` | 18.73 GB | 733 tensors, 40 layers, **no MTP/d2t** [X] |
+| `dspark-MiniCPM-V-4_7-35B-A3B-Q8_0.gguf` | `dflash` | 0.42 GB | 62 tensors, 5 blocks, parallel drafter [X] |
+| `mmproj-model-f16.gguf` | `clip` (mmproj) | 1.12 GB | SoViT vision tower, 460 tensors [X] |
+| `config.json` | HF original | — | `MiniCPMV4_7ForConditionalGeneration` |
+
+## 1. Main model KV map [X]
+
+```
+general.architecture      = qwen35moe          (NOT qwen4exp!)
+qwen35moe.block_count     = 40                (no extra MTP block)
+qwen35moe.context_length  = 262144
+qwen35moe.embedding_length= 2048
+qwen35moe.attention.head_count    = 16
+qwen35moe.attention.head_count_kv = 2
+qwen35moe.attention.key_length    = 256       (head_dim k)
+qwen35moe.attention.value_length  = 256       (head_dim v)
+qwen35moe.rope.dimension_sections = [11, 11, 10, 0]   (mrope: z y x t)
+qwen35moe.rope.dimension_count    = 64        (partial rotary: 64 of 256)
+qwen35moe.rope.freq_base   = 1e7
+qwen35moe.rope.section_order = 'zyxt'
+qwen35moe.attention.recurrent_layers = [T,T,T,F] × 10  (GDN on 3 of 4)
+qwen35moe.full_attention_interval = 4
+qwen35moe.expert_count = 256, expert_used_count = 8
+qwen35moe.expert_feed_forward_length = 512
+qwen35moe.expert_shared_feed_forward_length = 512
+qwen35moe.ssm.conv_kernel = 4
+qwen35moe.ssm.state_size  = 128   (GDN head dim)
+qwen35moe.ssm.group_count = 16    (k heads; key_dim  = 16*128 = 2048)
+qwen35moe.ssm.time_step_rank = 32 (v heads; value_dim = 32*128 = 4096)
+qwen35moe.ssm.inner_size  = 4096
+tokenizer.ggml.model = gpt2, pre = qwen35
+vocab = 248144, bos 248045, eos 248046, unk 248077, pad 248044
+general.sampling: top_k 20, top_p 0.95, temp 1.0
+quant: IQ4_XS (attn_q/attn_qkv/gate/up/down_exps/shexp/ssm_out/ssm_alpha/ssm_beta),
+       Q5_K (attn_v, shexp v?), Q6_K (output), F32 (norms, ssm_a, ssm_dt.bias, conv1d, router)
+```
+
+## 2. Tensor map (per layer blk.N, N = 0..39) [X]
+
+Common:
+```
+blk.N.attn_norm.weight        F32   2048
+blk.N.attn_post_norm.weight   F32   2048   <-- NEW vs qwen4exp (post-residual norm before FFN)
+blk.N.ffn_gate_inp.weight     F32   256×2048 (router)
+blk.N.ffn_gate_exps.weight    IQ4_XS 512×2048×256
+blk.N.ffn_up_exps.weight      IQ4_XS 512×2048×256
+blk.N.ffn_down_exps.weight    IQ4_XS 2048×512×256
+blk.N.ffn_gate_inp_shexp.weight F32 2048
+blk.N.ffn_gate_shexp.weight   IQ4_XS 512×2048
+blk.N.ffn_up_shexp.weight     IQ4_XS 512×2048
+blk.N.ffn_down_shexp.weight   IQ4_XS 2048×512
+```
+
+Full-attention layers (N % 4 == 3) [X]:
+```
+blk.N.attn_q.weight   IQ4_XS 8192×2048   fused per head: [q 256 | gate 256] × 16 heads
+blk.N.attn_k.weight   IQ4_XS 512×2048
+blk.N.attn_v.weight   Q5_K   512×2048
+blk.N.attn_output.weight IQ4_XS 4096×2048   (4096 = 16 heads × 256, gated attn out -> 2048)
+blk.N.attn_q_norm.weight F32 256
+blk.N.attn_k_norm.weight F32 256
+NO indexer tensors (unlike qwen4exp).
+```
+
+GDN / linear-attention layers (else) [X]:
+```
+blk.N.attn_qkv.weight   Q5_K   8192×2048   [q 2048 | k 2048 | v 4096]  (order confirmed in qwen35moe.cpp:424-445)
+blk.N.attn_gate.weight  IQ4_XS 4096×2048   z gate (SEPARATE tensor, unlike qwen4exp fused qkv_gate)
+blk.N.ssm_beta.weight   IQ4_XS 2048×32     (separate, not fused beta_alpha)
+blk.N.ssm_alpha.weight  IQ4_XS 2048×32
+blk.N.ssm_conv1d.weight F32   8192×4   (conv_dim = 2*key_dim + value_dim = 2048*2+4096 = 8192)
+blk.N.ssm_dt.bias       F32   32
+blk.N.ssm_a             F32   32
+blk.N.ssm_norm.weight   F32   128 (head_v_dim)
+blk.N.ssm_out.weight    IQ4_XS 4096×2048
+```
+
+Top level:
+```
+token_embd.weight    IQ4_XS 248144×2048
+output_norm.weight   F32   2048
+output.weight        Q6_K  248144×2048
+```
+
+Deltas vs qwen4exp loader (crates/model/src/load.rs today):
+- GDN: qwen4exp has fused `attn_qkv_gate` (12288) + `ssm_beta_alpha` (64).
+  qwen35moe: `attn_qkv` (8192) + `attn_gate` (4096) + separate `ssm_beta`/`ssm_alpha`.
+  NOTE: q/k order inside attn_qkv must be confirmed against llama.cpp build order
+  (delta-net-base: qkv = [q|k|v]? verify — GGUF name order is attn_qkv then attn_gate).
+- Full attn: same fused q|gate as qwen4exp (engine attn.rs already matches),
+  but NO indexer.{q,k}_proj/norms → remove sparse-attention path.
+- NO hc_* tensors → plain residual (HC streams = 1).
+- NO ple_* tensors, no PLE layer, no .plegg sidecar.
+- NO blk.40 MTP block, no d2t, no draft_vocab → speculation via DSpark (below).
+- NEW per-layer `attn_post_norm` applied to the post-attention residual before FFN.
+
+## 3. Forward pass (from llama.cpp qwen35moe.cpp) [X read, X CPU-parity-checked 2026-12-17]
+
+```
+h = tok_embd[token]
+for il in 0..40:
+    x = rmsnorm(h, attn_norm[il])
+    if recurrent[il]:                      # GDN layer
+        y = gdn_block(x, il)              # delta-net-base: conv1d -> gated rmsnorm(z)
+                                           # -> delta rule state -> ssm_norm -> ssm_out
+    else:                                  # full attention (every 4th)
+        qf = attn_q[il] · x               # 8192 = per head [q|gate]
+        q, gate = split(qf)               # per head 256|256
+        q = rmsnorm(q, attn_q_norm[il])
+        k = attn_k[il] · x; k = rmsnorm(k, attn_k_norm[il])
+        v = attn_v[il] · x
+        q, k = rope_partial(q, k, pos, sections=[11,11,10], dims=64, order=zyxt, theta=1e7)
+        o = attention(q, k, v) * sigmoid(gate)
+        y = attn_output[il] · o
+    h = h + y                             # plain residual (no HC)
+    p = rmsnorm(h, attn_post_norm[il])   # NEW
+    f = moe_ffn(p, il)                   # router top-8 + shared expert, swiglu
+    h = h + f
+h = rmsnorm(h, output_norm)
+logits = output · h
+```
+
+MoE FFN (standard qwen35moe): router = ffn_gate_inp · p (256 logits, top-8, no
+expert-choice bias), routed = sum_i gate_i · swiglu(gate_exps_i, up_exps_i) → down_exps_i,
+plus shared expert path (ffn_gate_inp_shexp is a per-layer scalar/routing weight for
+the shared expert — confirm exact formula in qwen35moe.cpp build_layer_ffn).
+
+GDN block (delta-net-base + qwen35moe.cpp build_layer_attn_linear, verified [X]):
+```
+qkv = attn_qkv · x          # 8192 = [q 2048 | k 2048 | v 4096]
+z   = attn_gate · x         # 4096
+beta  = sigmoid(ssm_beta · x)                    # per v-head [32]
+alpha = softplus(ssm_alpha · x + ssm_dt.bias)    # [32]
+decay = alpha * ssm_a                            # per v-head [32]
+conv_out = silu(causal_conv1d(qkv, kernel 4))   # NOTE: silu AFTER conv, no pre-gating
+q, k = split(conv_out); l2_normalize q and k per k-head (128-dim)
+v = rest(conv_out)
+state update: delta rule per v-head (128×128 state, 32 heads), decay/beta as above
+out = gated_rmsnorm(state_out, ssm_norm) * silu(z)   # build_norm_gated: rms(x,w)*silu(z)
+y = ssm_out · out
+```
+
+## 4. DSpark draft model (speculation plan) [X header read]
+
+`dflash` arch, 62 tensors, Q8_0, 0.42 GB:
+```
+dflash.block_count = 5, feed_forward_length = 6144, dense (no MoE)
+dflash.attention.head_count = 8, head_count_kv = 2, key/value_length = 256
+dflash.rope.dimension_sections = [128, 0, 0, 0]  (no mrope; 128 of 256 rotary)
+dflash.block_size = 15               # drafts up to 15 tokens per round?
+dflash.target_layers = [4, 12, 20, 28, 36]   # taps into trunk hidden states
+dflash.sample_from_anchor = True
+dflash.has_confidence_head = True
+```
+Design: run draft block-parallel from tapped hidden states of the target's
+layers 4/12/20/28/36, propose a block, verify with the target (same verify
+machinery as MAD-Engine's MTP spec path). The confidence head gives per-position
+acceptance prediction → adaptive block size. MAD-Engine research already covers
+`dflash`/`dflash2` (bench/DFLASH2-FINDINGS.md, research gguf-header-dflash2-*.txt)
+and llama.cpp has `src/models/dflash.cpp` + `dflash2.cpp` as the reference.
+
+The main GGUF has NO MTP tensors, so DSpark is the only speculation source.
+This is the "roof-off" lever: block-parallel drafting of 15 tokens with a 389M
+dense model should beat MTP depth-2 by a wide margin if acceptance holds.
+
+## 5. Vision tower (mmproj-model-f16.gguf) [X header read]
+
+```
+general.architecture = clip, general.type = mmproj
+clip.vision.embedding_length = 1152, block_count = 27, head_count = 16
+clip.vision.image_size = 448, patch_size = 14
+clip.vision.projection_dim = 2048
+clip.vision.feed_forward_length = 4304
+clip.projector_type = minicpmv4_7
+image_mean/std = 0.5
+```
+SoViT-style tower (1152-dim, 27 blocks) + projector to 2048. MAD-Engine's
+`vit_*` kernels target the Qwen4 mmproj — verify whether that tower is also
+1152/27 (likely, same SigLIP-SO400M family) and reuse; otherwise port kernels.
+Image slicing/tiling for MiniCPM-V: check `tools/mtmd/models/minicpmv.cpp`
+in llama.cpp for the slice scheme (native-res slicing into 448px tiles).
+
+## 6. Port plan (MAD-Engine → MAD-MiniCPM)
+
+Phase 1 (CPU, no GPU):
+- [x] scaffold workspace (crates, kernels, tools copied)
+- [x] GGUF recon (this doc)
+- [ ] crates/model: config.rs for `qwen35moe` (drop hc/idx/ple/nextn/compress
+      requirements; vocab 248144; section_order zyxt; context 262144)
+- [ ] crates/model: load.rs tensor map per §2 (separate attn_qkv/attn_gate/
+      ssm_beta/ssm_alpha; no indexer/hc/ple; add post_norm)
+- [ ] crates/tokenizer: pre-tokenizer `qwen35` support (vocab 248144)
+- [ ] CLI `info`/`quant-check`/`tokenize` on the real GGUF
+
+Phase 2 (CPU reference):
+- [ ] crates/reference: qwen35moe forward per §3
+- [ ] parity vs llama.cpp CPU backend (tensor-by-tensor, KL gate) — user runs
+      llama.cpp on CPU only when ready
+
+Phase 3 (GPU graph):
+- [ ] decode graph: plain residual (HC=1 pass-through), remove indexer/sparse
+      path, add post_attention_norm, GDN with separate qkv/gate/beta/alpha
+- [ ] kernels: reuse mv_/gemm_/gdn_/moe_/attn_; add post-norm + verify
+      attn_gate ordering (qwen4exp gate is per-head interleaved — same here)
+- [ ] prefill path: adapt decode/prefill/* (drop ple.rs, mtp.rs hooks)
+
+Phase 4 (speculation = the speed):
+- [ ] DSpark loader + draft graph (dflash block-parallel, target taps
+      [4,12,20,28,36], confidence head gating)
+- [ ] wire into spec/ machinery (replace MTP draft source)
+- [ ] adaptive block size, margins tuning (bench/PROTOCOL.md B7-style runs)
+
+Phase 5 (vision, later):
+- [ ] mmproj load + vit kernels for SoViT-1152 + minicpmv4_7 projector
+- [ ] image slicing (mtmd minicpmv.cpp reference)
+
+Hard rules inherited from MAD-Engine CLAUDE.md: no GPU workload while the user
+works; kernel must match CPU reference + KL gate before "faster"; llama.cpp is
+read-only reference.
+## 7. CPU reference parity results (2026-12-17) [X]
+
+Ground truth: CPU-only llama.cpp oracle (`/tmp/minicpm-oracle/oracle.cpp`, public C API,
+prebuilt libs from ~/ai-models/llama.cpp/build/bin, n_gpu_layers=0, IQ4_XS).
+
+Verified line-by-line against llama.cpp sources:
+
+- Delta rule: `ggml_compute_forward_gated_delta_net_one_chunk` (ggml-cpu/ops.cpp) —
+  v-head j -> k-head `j % H_k` (`ik1 = iv1 % nek1`), scalar per-head gate
+  (`reshape_4d(gate, 1, num_v_heads, ...)` -> ne[0]=1, non-KDA path), ordering
+  decay -> delta update -> output, scale 1/sqrt(S_v), transposed state
+  `s[j*S_v+i] = S[i][j]` (algebraically identical to our row-major copy).
+- l2-norm: `build_gdn_l2_norm` (models.h) = `rms_norm(x, eps/n) * 1/sqrt(n)` — matches.
+- z-gate: `build_norm_gated` = `rms_norm(x, w) * silu(z)` — SILU (the one qwen4exp
+  difference; original reference bug, fixed).
+- MoE: `build_moe_ffn` softmax over all 256 -> top-8 -> weights/sum clamped at
+  6.103515625e-5 (no expert groups, no norm eps key, no weights_scale in GGUF) — matches.
+- RoPE: HF `mrope_interleaved=true`, sections [11,11,10] (t,h,w), theta 1e7, partial 0.25.
+  llama.cpp ZYXT + `ggml_mrope_cache_init` interleaved branch; for text (t=y=x) axis choice
+  is irrelevant; freq `pos * base^(-2m/64)` over pairs, NEOX pair layout (m, m+32) — matches.
+- Tokenizer: `pre=qwen35` -> `ignore_merges=false` (qwen4-only behavior); ids exact.
+
+Golden gate: `crates/reference/tests/minicpm_parity.rs` (3 probe prompts, 5/8/17 tokens).
+Result: top-k ordering identical, |Δlogit| <= 0.19, oracle top-1 within our top-2 on all
+probes. Greedy top-1 can flip on near-ties ('The' 15.633 vs 'Paris' 15.604 at the 8-token
+probe) because the oracle computes quantized IQ4_XS matmuls while the reference dequantizes
+to fp32 — expected noise, NOT a state bug. No accumulating drift over 17 tokens.
+
+## 8. GPU decode step (Phase 3, first cut 2026-12-18) [X committed, pending on-card run]
+
+`engine::minicpm::MiniCpmDecoder` — one recorded command buffer per token, plain
+residual graph: host-side IQ4_XS embedding dequant (step buffer) → 40 ×
+[RMS(attn_norm) → GDN(silu) | dense GQA attn → axpy → RMS(post_attention_norm) →
+MoE → axpy] → RMS(output_norm) → LM head (Q6_K, 248144) → sampler.
+
+Kernel reuse and deltas (TODO M1–M4):
+- `gdn_gnorm` gains a `gate` push constant: 0 = sigmoid (qwen4exp), 1 = silu
+  (qwen35moe). Separate MiniCPM GDN tensors (`attn_qkv` 8192, `attn_gate` 4096,
+  `ssm_beta`/`ssm_alpha` 32) are projected into the fused scratch layouts
+  (`qkvz` q|k|v|z, `ba` beta|alpha), so conv/delta/norm/out run unchanged.
+- Attention: `attn_sparse` DENSE specialization (constant_id 4) attends the
+  contiguous cells 0..pos; `attn_prep` runs only workgroups 0..17 (no indexer);
+  `attn_combine` merges chunk partials + output gate. Cap: 256 chunks × 64 =
+  16384 cells (TODO M4: hierarchical merge for the 262144 context).
+- New `rms.comp` / `axpy.comp`; MoE, mat-vec, sampler reused as-is (tensor names
+  and geometry match qwen4exp).
+
+Gate: `crates/engine/tests/minicpm.rs` (ignored, needs the GPU) — greedy top-1
+after "The capital of France is" must be 11751 (" Paris"), then prints 11 further
+tokens for eyeball comparison with the oracle. Run:
+`cargo test -p engine --release --test minicpm -- --ignored --nocapture`.
+
+### 8.1 Bisection snapshots (wrong top-1: got 271, expected 11751)
+
+After the RMS kernel fix the step still misses. To localize in ONE card run:
+
+- CPU: `MiniRef::step_trace` records per layer `[x | y | res | f]` (mixer input,
+  mixer output, residual after mixer, MoE output), 4 × 2048 f32.
+- GPU: `MiniCpmDecoder` allocates a snapshot region (40 × 4 × 2048 f32 ≈ 1.3 MiB);
+  `set_snap(true)` re-records the graph with buffer copies of those four buffers
+  after each stage. `dump_snapshots()` downloads the region.
+- Test: `crates/engine/tests/minicpm_layer_diff.rs` runs the prompt through both
+  paths and prints per-layer rel-L2 per stage; the first cell > 0.05 names the
+  buggy stage. Run:
+  `cargo test -p engine --release --test minicpm_layer_diff -- --ignored --nocapture`.
+
+### 8.2 RESOLVED — GPU decode parity (2026-12-18)
+
+Root cause of the wrong top-1: the residual stream was never seeded — `axpy`
+always accumulates into the `res` buffer, so layer 0 added the mixer output to
+*uninitialized* memory instead of the embedding. Fix: copy the embedding row
+(step+STEP_EMB) into `res` before the layer loop.
+
+After the fix, `minicpm_layer_diff` reports rel-L2 < 0.0003 for all 40 layers ×
+4 stages, and the GPU top-10 matches the CPU reference to 2 decimals
+(11751 17.85 / 264 16.48 / 799 15.93 / 279 15.48 / 524 14.49 ...).
+Phase 3 decode graph: **parity on card**.
+
+### 8.3 Throughput baseline (RX 7900 XTX, 2026-12-18)
+
+`minicpm_bench`: 128 greedy steps in 0.513 s → **249.3 tok/s** (ctx 141,
+IQ4_XS, f32 KV, single recorded command buffer replayed per token). The greedy
+text degenerates into a repeat loop (no penalties/sampling), which is expected.
+
+Baseline for Phase 4 (DSpark speculation): target 350-600 tok/s.

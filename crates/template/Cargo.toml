@@ -1,0 +1,19 @@
+[package]
+name = "template"
+description = "Renders the GGUF-embedded Qwen4 chat template exactly like llama-server"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gguf = { path = "../gguf" }
+minijinja = { version = "2", features = ["json", "loop_controls", "preserve_order"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+ureq = { version = "3", features = ["json"] }
+
+[lints]
+workspace = true

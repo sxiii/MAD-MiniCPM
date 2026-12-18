@@ -1,0 +1,35 @@
+[package]
+name = "server"
+build = "../build-version.rs"
+description = "OpenAI-compatible HTTP server with one or two resident conversations"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "amd-engine-server"
+path = "src/main.rs"
+
+[dependencies]
+engine = { path = "../engine" }
+gpu = { path = "../gpu" }
+model = { path = "../model" }
+tokenizer = { path = "../tokenizer" }
+template = { path = "../template" }
+vision = { path = "../vision" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal", "macros", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+libc = "0.2"
+sha2 = "0.11"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+ureq = { version = "3", features = ["json"] }
+
+[lints]
+workspace = true
