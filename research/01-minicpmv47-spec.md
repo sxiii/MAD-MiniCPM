@@ -898,6 +898,10 @@ semantics (decode time measures the generation loop; the bookkeeping stall stays
 and the ttft). The 399 ms turn is reply re-tokenisation drift (slot A hits 214 of 307 tokens,
 `prompt_n` 93) — the resume rule's known fallback, and the case slot A exists for.
 
+**Fourth run, after the `t_gen` move** (2026-12-18): "What is 2+2?" back to 290-291 tok/s, text
+summary 144.3/222.6/291.2 at ttft 82.2 ms — the baseline to within a token per second; multiturn
+unchanged (183.0/235.9/258.4, 61.5%, ttft 107.1 ms, `cache_n` [0, 91, 190, 214]).
+
 **Closed** (2026-12-18): the cache costs the cold path nothing measurable, slot B turns a growing
 conversation's prefill into a ~66-70 MB restore plus a few tokens, and slot A covers the
-re-tokenisation fallback. On-card confirmation of the `t_gen` move pending.
+re-tokenisation fallback (the 399 ms turn: 214 of 307 tokens restored instead of a cold start).
