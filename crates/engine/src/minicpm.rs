@@ -1591,19 +1591,21 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             "copy_slot {src} -> {dst} beyond the seq_cap"
         );
         assert!(cells as u64 <= self.ctx as u64, "copy of {cells} cells beyond the context");
-        let gdn = Self::gdn_slot_bytes();
-        let kv_layer = self.ctx as u64 * Self::KV_CELL;
-        let (src, dst, buf) = (
-            self.states + src as u64 * gdn,
-            self.states + dst as u64 * gdn,
-            &self.arena.buffer,
-        );
-        let kv_src = self.kv + src as u64 * Self::n_attn() as u64 * kv_layer;
-        let kv_dst = self.kv + dst as u64 * Self::n_attn() as u64 * kv_layer;
-        let bytes = (cells as u64) * Self::KV_CELL;
+        let (src_off, dst_off, kv_src, kv_dst, gdn, bytes) =
+            Self::copy_slot_offsets(
+                self.base(),
+                self.states,
+                self.kv,
+                src as u64,
+                dst as u64,
+                cells as u64,
+                self.ctx,
+            );
+        let buf = &self.arena.buffer;
         self.gpu.once(|r| {
-            r.copy(buf, src - buf.addr, buf, dst - buf.addr, gdn);
+            r.copy(buf, src_off, buf, dst_off, gdn);
             for a in 0..Self::n_attn() {
+                let kv_layer = self.ctx as u64 * Self::KV_CELL;
                 r.copy(
                     buf,
                     kv_src + a as u64 * kv_layer - buf.addr,
@@ -1613,6 +1615,31 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
                 );
             }
         })
+    }
+
+    /// The arena-relative offsets of [`MiniCpmDecoder::copy_slot`], as pure arithmetic (the unit
+    /// tests pin it: the slot strides apply to the states/kv bases, never to an absolute address).
+    #[allow(clippy::too_many_arguments)]
+    fn copy_slot_offsets(
+        base: u64,
+        states: u64,
+        kv: u64,
+        src: u64,
+        dst: u64,
+        cells: u64,
+        ctx: u32,
+    ) -> (u64, u64, u64, u64, u64, u64) {
+        let gdn = Self::gdn_slot_bytes();
+        let n_attn = Self::n_attn() as u64;
+        let kv_layer = ctx as u64 * Self::KV_CELL;
+        (
+            states + src * gdn - base,
+            states + dst * gdn - base,
+            kv + src * n_attn * kv_layer,
+            kv + dst * n_attn * kv_layer,
+            gdn,
+            cells * Self::KV_CELL,
+        )
     }
 
     // ---- prefix cache (phase 8, item 8): snapshot and restore of the committed state ----
@@ -1840,6 +1867,29 @@ mod batch_layout_tests {
         };
         assert_eq!(kv_of(1, 0, 4096), kv_slot_b);
         assert_eq!(kv_of(0, 1, 4096), 4096 * MiniCpmDecoder::KV_CELL);
+    }
+
+    #[test]
+    fn copy_slot_offsets_are_arena_relative() {
+        // the regression this pins: the slot strides must apply to the states/kv BASES, never to
+        // an absolute address (a shadowed binding once multiplied a device address by the slot
+        // stride and the migration copied from garbage)
+        let base = 0x1000_0000;
+        let states = base + 0x2000;
+        let kv = base + 0x9000;
+        let gdn = MiniCpmDecoder::gdn_slot_bytes();
+        let kv_layer = 4096 * MiniCpmDecoder::KV_CELL;
+        let n_attn = MiniCpmDecoder::n_attn() as u64;
+        let (src_off, dst_off, kv_src, kv_dst, g, bytes) =
+            MiniCpmDecoder::copy_slot_offsets(base, states, kv, 0, 2, 19, 4096);
+        assert_eq!(src_off, 0x2000);
+        assert_eq!(dst_off, 0x2000 + 2 * gdn);
+        assert_eq!(kv_src, kv);
+        assert_eq!(kv_dst, kv + 2 * n_attn * kv_layer);
+        assert_eq!(g, gdn);
+        assert_eq!(bytes, 19 * MiniCpmDecoder::KV_CELL);
+        // every offset stays inside a seq_cap-slot arena
+        assert!(dst_off + gdn <= MiniCpmDecoder::gdn_slot_bytes() * 4);
     }
 
     #[test]
