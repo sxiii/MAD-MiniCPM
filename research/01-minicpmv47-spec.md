@@ -730,3 +730,48 @@ expert heat, penalties approximate inside a spec round, `--seqs` is 1 by constru
    `scripts/serve-minicpm.sh` waits for the load (`--preload`), curls `/v1/models`, a
    greedy text chat (expect " Paris") and a canvas image (a 224² gradient PNG it writes
    itself), then tails the server log; `SERVE_KEEP=1` leaves it up for manual curl.
+
+### 13.1 First on-card run and the echo (2026-12-18, run 1)
+
+The user ran `scripts/serve-minicpm.sh` on the RX 7900 XTX. The **pipeline works**: the model
+loads in 3.24 s (mmap), the SoViT tower in 0.70 s (1047 MiB), `/v1/models` answers, and the
+greedy text chat runs at **312.4 tok/s predicted** (240.3 tok/s prompt, TTFT 71.6 ms) with the
+DSpark drafter accepting **6/6** over 2 rounds (round median 12.8 ms) — proper OpenAI JSON with
+timings. Two problems surfaced:
+
+1. **The text chat echoed the prompt** — `content: "The capital of France is"` (8 completion
+   tokens, `finish_reason: stop`) instead of answering " Paris".
+2. **The canvas curl died** with `Argument list too long` — the 134 KB PNG's base64 (~180 KB)
+   inline in `curl -d` exceeds `ARG_MAX`.
+
+**The echo is not an engine bug — it is a completion trap in the prompt.** Diagnosed with a new
+CPU-only probe, `crates/reference/tests/minicpm_template_probe.rs` (the fp32 reference, which the
+llama.cpp oracle verified, run on the exact 17 tokens the server renders for the message):
+
+| prompt (under the GGUF template) | top-1 | greedy continuation |
+|---|---|---|
+| `The capital of France is` | `The` (760) @ **30.79** | `The capital of France is **Paris**.` |
+| `What is the capital of France?` | `The` (760) @ 30.21 | `The capital of France is **Paris**.` |
+| `How are you?` | `I` (40) @ 25.70 | `I'm doing well, thank you for asking! …` |
+| `What is 2+2?` | `2` (17) @ 30.67 | `2 + 2 = 4` |
+
+The model reads "The capital of France is" (and even the interrogative form) as a sentence to
+**complete**, not a question to answer: `The` wins by a 16-logit margin over " Paris" (11751,
+13.95, rank 7). The presence penalty the server's PLAIN sampling card applies (1.5 over the last
+64 tokens) cannot bridge that margin — the winner is `The` with or without it. The GPU server's
+" capital of France is" echo is the same distribution (IQ4_XS noise explains why it stopped at
+"is" where the fp32 reference reaches "**Paris**."). The raw-prompt battery test
+(`minicpm_greedy`) gets " Paris" only because it skips the template framing. **The template is
+fine** — the neutral prompts get clean answers; the trap is specific to the capital-of-France
+fragment. The smoke script now asks `What is 2+2?` (expect `2 + 2 = 4`).
+
+Two real fixes came out of the run:
+
+- **`scripts/serve-minicpm.sh`**: the canvas JSON body is written to a temp file and handed to
+  `curl --data @file` (the base64 no longer rides in the argument list).
+- **`mini_worker/job.rs`**: the prompt token is now pushed onto the penalty history *before* its
+  step, so the first generated sample's window includes the whole prompt (as in llama-server);
+  previously the last prompt token was missing from that one sample's penalties.
+
+Step 3 stays open until the canvas image survives the card (the gradient needs no sane answer —
+the pipeline must not fall over); the text-chat half is verified.

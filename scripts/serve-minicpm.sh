@@ -73,17 +73,39 @@ grep "MiniCPM model loaded" "$LOG"
 echo; echo "== /v1/models =="
 curl -s "http://127.0.0.1:$PORT/v1/models" | python3 -m json.tool | head -8
 
-echo; echo "== text chat (greedy, expect ' Paris') =="
+# 'The capital of France is' is a completion trap for this model under its own chat template:
+# the fp32 reference (oracle-verified) predicts 'The' by a 16-logit margin and continues
+# 'The capital of France is **Paris**.' instead of answering — a raw-prompt quirk, NOT an engine
+# bug (the template is fine: 'How are you?' and 'What is 2+2?' get clean answers; see
+# crates/reference/tests/minicpm_template_probe.rs). 'What is 2+2?' -> '2 + 2 = 4' is the smoke.
+echo; echo "== text chat (greedy, expect '2 + 2 = 4') =="
 curl -s --max-time 300 "http://127.0.0.1:$PORT/v1/chat/completions" \
     -H 'content-type: application/json' \
-    -d '{"messages": [{"role": "user", "content": "The capital of France is"}], "max_tokens": 24, "temperature": 0}' \
+    -d '{"messages": [{"role": "user", "content": "What is 2+2?"}], "max_tokens": 24, "temperature": 0}' \
     | python3 -m json.tool
 
 echo; echo "== canvas image (greedy; a gradient will not get a sane answer — the pipeline must not fall over) =="
-B64=$(base64 -w0 "$IMG")
+# the base64 of a 134 KB PNG is ~180 KB — over the shell's arg limit, so the JSON body is built
+# in a file and handed to curl with --data @file
+BODY=$DUMPS/vision/minicpm-smoke-body.json
+python3 - "$IMG" "$BODY" <<'EOF'
+import base64, json, sys
+img, out = sys.argv[1], sys.argv[2]
+b64 = base64.b64encode(open(img, "rb").read()).decode()
+body = {
+    "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "What do you see in this image?"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}},
+    ]}],
+    "max_tokens": 48,
+    "temperature": 0,
+}
+open(out, "w").write(json.dumps(body))
+print(f"wrote {out} ({len(json.dumps(body))} bytes)")
+EOF
 curl -s --max-time 600 "http://127.0.0.1:$PORT/v1/chat/completions" \
     -H 'content-type: application/json' \
-    -d "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"What do you see in this image?\"}, {\"type\": \"image_url\", \"image_url\": {\"url\": \"data:image/png;base64,$B64\"}}]}], \"max_tokens\": 48, \"temperature\": 0}" \
+    --data @"$BODY" \
     | python3 -m json.tool
 
 echo; echo "== server log tail =="

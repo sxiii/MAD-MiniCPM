@@ -931,6 +931,8 @@ dependencies = [
  "model",
  "quant",
  "rayon",
+ "serde_json",
+ "template",
  "tokenizer",
  "vision",
 ]

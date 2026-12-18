@@ -170,6 +170,7 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
             );
             cell = (i + cell_count) as u32;
             // the chunk is closed by </image>, a real token at the cell after the last one
+            hist.push(vision::VISION_END);
             fresh(&mut params, &mut rng, &hist);
             let out = gpu_stop!(
                 shop.driver.prompt_step(vision::VISION_END, cell, &params),
@@ -177,17 +178,17 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
             );
             cell += 1;
             first = Some(out.token);
-            hist.push(vision::VISION_END);
             i += cell_count + 1;
             ii += 1;
             continue;
         }
         let tok = req.prompt[i];
+        // the token is in context before its step's sample is penalised (as in llama-server)
+        hist.push(tok);
         fresh(&mut params, &mut rng, &hist);
         let out = gpu_stop!(shop.driver.prompt_step(tok, cell, &params), sink);
         cell += 1;
         first = Some(out.token);
-        hist.push(tok);
         i += 1;
     }
     let prompt_s = t_prompt.elapsed().as_secs_f64();
