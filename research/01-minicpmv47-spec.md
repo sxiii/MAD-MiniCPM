@@ -495,3 +495,70 @@ stays untouched.
    the image part as one `` marker per image.
 6. [ ] **on-card run**: the GPU integration test `minicpmv_vit_llm::canvas_prompt` (user runs it; logs read
    from `~/dumps/logs`).
+
+### 11.1 Outcome and the discovery (2026-12-18, on-card run attempt)
+
+Steps 1–5 were implemented and pushed (`57aa012`…`6dd1243`, plus `317cc23`,
+`d1047b4` diagnostics); all CPU tests green (vision 21, engine lib 73,
+server lib 61). The on-card run of `minicpmv_vit_llm::canvas_prompt` then
+failed at `model::Weights::open`:
+
+```
+not the Unsloth UD-IQ4_XS quantisation this engine runs: "output.weight":
+Q6_K [2048, 248144] in shard 1, expected Q6_K [2048, 248320]
+```
+
+**This workspace holds two parallel engines:**
+
+1. **The Qwen4 engine** (the scaffold's origin): `model::Weights` with the
+   Qwen4 tensor contract (`verify/layout.rs`: hc_*, indexer, vocab 248320),
+   `decode::Decoder`, `spec::generate_in`, `spec/images.rs`, and the server.
+   All of §11's vision plumbing (`ImageCells.canvas`, `Plan`, the server
+   canvas path) lives here — and it is *dormant* for MiniCPM-V: this engine
+   cannot open the MiniCPM-V GGUF (different vocab, no hc/indexer tensors).
+2. **The MiniCPM engine** (phases 1–4): `MiniCpmDecoder` (`N_VOCAB` 248144,
+   its own kernels, GDN + attention every 4th layer), `MiniCpmSpec`, the
+   dspark drafter — the path that ran at 351 tok/s. **It is text-only**:
+   scalar RoPE positions, no M-RoPE table, no embedding-row injection point
+   beyond the text lookup.
+
+So the canvas geometry (step 1), the row assembly (step 2) and the SoViT GPU
+tower (phase 5) stand and are reusable; the `ImageCells.canvas`/server work
+(steps 3–5) is additive and harmless but currently unreachable for MiniCPM-V;
+the integration test (step 4) was built on the wrong engine and must be
+rewritten against `MiniCpmDecoder`/`MiniCpmSpec`.
+
+## 12. Phase 6 — vision in the MiniCPM decode path (plan, 2026-12-18)
+
+The MiniCPM engine needs what the qwen4 spec machine has: M-RoPE positions
+and embedding rows. The good news from the code:
+
+- `MiniCpmDecoder::step` already copies a host-side embedding row into the
+  step buffer (`STEP_EMB`, `quant::dequantize_rows(embd, tok, 1)`) — an image
+  cell is the same write with the tower's row instead of the lookup.
+- The step buffer's word 0 is the scalar position; the attention kernel
+  (`attn_prep`/rope, layers `i % 4 == 3`) consumes it. M-RoPE means the
+  kernel reads `(t, y, x)` per cell instead.
+
+**Steps:**
+
+1. [ ] **M-RoPE positions in `MiniCpmDecoder`**: a position table like
+   `decode/vision.rs` (`[cell][3]` u32, 16 B/cell) the attention rope reads;
+   text-only decode fills `[p; 3]` and must stay **bit-identical** to today
+   (gate: existing `minicpm.rs`/`minicpm_dspark.rs` logits unchanged).
+2. [ ] **Row injection**: a prompt step that takes an embedding row for the
+   cell (canvas chunks and any precomputed rows), via the existing `STEP_EMB`
+   path; `MiniCpmSpec` grows `prompt_cells(rows, pos3, …)` beside
+   `prompt_step`.
+3. [ ] **Oracle**: `reference::minicpm` accepts rows/positions per cell (its
+   cache injection already exists for taps), so GPU decode can be checked
+   against fp32 with the canvas in the prompt.
+4. [ ] **Integration test**: rewrite `minicpmv_vit_llm` on this engine —
+   224² image → SoViT tower (GPU or reference) → `assemble` → prompt with
+   `VISION_START`/cells/`VISION_END` → stable decode; positions per
+   `canvas_pos`.
+5. [ ] **dspark + bench with an image** (the drafter's taps see image cells;
+   check acceptance does not collapse), then serving on the MiniCPM worker.
+
+Steps 3–5 of §11 stay as they are: when a MiniCPM server worker appears, the
+canvas API path is already wired; until then they are dormant, not wrong.
