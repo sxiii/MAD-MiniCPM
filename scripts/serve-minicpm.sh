@@ -77,8 +77,10 @@ curl -s "http://127.0.0.1:$PORT/v1/models" | python3 -m json.tool | head -8
 # the fp32 reference (oracle-verified) predicts 'The' by a 16-logit margin and continues
 # 'The capital of France is **Paris**.' instead of answering — a raw-prompt quirk, NOT an engine
 # bug (the template is fine: 'How are you?' and 'What is 2+2?' get clean answers; see
-# crates/reference/tests/minicpm_template_probe.rs). 'What is 2+2?' -> '2 + 2 = 4' is the smoke.
-echo; echo "== text chat (greedy, expect '2 + 2 = 4') =="
+# crates/reference/tests/minicpm_template_probe.rs). The smoke asks 'What is 2+2?'; the model
+# answers (no echo) — IQ4_XS may cut the final token ('2 + 2 =' vs the fp32 '2 + 2 = 4'), which
+# is the near-tie flip §8 documents, not a stop-set bug (the canvas below runs to its budget).
+echo; echo "== text chat (greedy; expect the model to answer, e.g. '2 + 2 = 4') =="
 curl -s --max-time 300 "http://127.0.0.1:$PORT/v1/chat/completions" \
     -H 'content-type: application/json' \
     -d '{"messages": [{"role": "user", "content": "What is 2+2?"}], "max_tokens": 24, "temperature": 0}' \

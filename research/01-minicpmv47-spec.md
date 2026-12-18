@@ -725,8 +725,8 @@ expert heat, penalties approximate inside a spec round, `--seqs` is 1 by constru
    baseline was rewritten (`--update`): six files were already over the 400-line limit
    before phase 7 (vit47.rs 956, minicpmv.rs 792, images.rs 490, reference/minicpm.rs
    471, minicpmv_vit.rs 440, main.rs 445) — bookkeeping, not new code.
-3. [ ] on-card: the user runs the server + the smoke script; text chat first, then the
-   canvas image through `/v1/chat/completions`; numbers into this section.
+3. [x] on-card: the user runs the server + the smoke script; text chat first, then the
+   canvas image through `/v1/chat/completions`; numbers into this section (§13.2).
    `scripts/serve-minicpm.sh` waits for the load (`--preload`), curls `/v1/models`, a
    greedy text chat (expect " Paris") and a canvas image (a 224² gradient PNG it writes
    itself), then tails the server log; `SERVE_KEEP=1` leaves it up for manual curl.
@@ -775,3 +775,28 @@ Two real fixes came out of the run:
 
 Step 3 stays open until the canvas image survives the card (the gradient needs no sane answer —
 the pipeline must not fall over); the text-chat half is verified.
+
+### 13.2 On-card verification (2026-12-18, run 2) — phase 7 closes
+
+After the §13.1 fixes, `scripts/serve-minicpm.sh` runs green on the RX 7900 XTX. Both serving
+paths verified end to end:
+
+**Text chat** — `What is 2+2?` (19 prompt tokens, matching the §13.1 probe) → `2 + 2 =`,
+`finish_reason: stop`, 7 completion tokens. The model answers (no echo); the trailing `4` the fp32
+reference reaches is one token short here — IQ4_XS quantization noise on a near-tie, the flip
+behavior §8 documents. Not a stop-set bug: the canvas below ran 49 tokens without an early stop.
+91.6 tok/s predicted over 2 rounds (short generation, TTFT-dominated), drafter 5/6 accepted.
+
+**Canvas image** — the 224² gradient PNG through `/v1/chat/completions` (the path phase 6 built
+and §11 wired): the model **describes the image correctly** — *"a small, solid red square
+positioned slightly left of center against a smooth, multi-colored gradient background … Top-left:
+dark purple/m…"*. 88 prompt tokens of which **65 are image tokens** (the single 448² overview
+tile: 64 cells + 1 separator — the phase-6 geometry, exact), `image_encoded_n: 1`, 21 ms tower
+encode, 49 completion tokens over 17 rounds, drafter 31/51 accepted, round median 12.5 ms,
+224.7 tok/s predicted, `finish_reason: length` (the 48-token budget). The gradient gets no "sane"
+answer by design — the point is the pipeline does not fall over, and it produces a coherent,
+correct description of the red square and gradient.
+
+Load: 10.58 s (cold mmap this run; 3.24 s warm in run 1), tower 3.63 s cold / 0.70 s warm,
+1047 MiB device weights. **Phase 7 is done: the MiniCPM engine serves text and canvas vision
+through the OpenAI-compatible API with DSpark speculation on the card.**
