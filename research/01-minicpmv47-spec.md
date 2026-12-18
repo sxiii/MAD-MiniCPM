@@ -196,34 +196,41 @@ in llama.cpp for the slice scheme (native-res slicing into 448px tiles).
 Phase 1 (CPU, no GPU):
 - [x] scaffold workspace (crates, kernels, tools copied)
 - [x] GGUF recon (this doc)
-- [ ] crates/model: config.rs for `qwen35moe` (drop hc/idx/ple/nextn/compress
+- [x] crates/model: config.rs for `qwen35moe` (drop hc/idx/ple/nextn/compress
       requirements; vocab 248144; section_order zyxt; context 262144)
-- [ ] crates/model: load.rs tensor map per §2 (separate attn_qkv/attn_gate/
+- [x] crates/model: load.rs tensor map per §2 (separate attn_qkv/attn_gate/
       ssm_beta/ssm_alpha; no indexer/hc/ple; add post_norm)
-- [ ] crates/tokenizer: pre-tokenizer `qwen35` support (vocab 248144)
-- [ ] CLI `info`/`quant-check`/`tokenize` on the real GGUF
+- [x] crates/tokenizer: pre-tokenizer `qwen35` support (vocab 248144)
+- [x] CLI `info`/`quant-check`/`tokenize` on the real GGUF
 
 Phase 2 (CPU reference):
-- [ ] crates/reference: qwen35moe forward per §3
-- [ ] parity vs llama.cpp CPU backend (tensor-by-tensor, KL gate) — user runs
-      llama.cpp on CPU only when ready
+- [x] crates/reference: qwen35moe forward per §3
+- [x] parity vs llama.cpp CPU backend (tensor-by-tensor, KL gate) — see §7
 
 Phase 3 (GPU graph):
-- [ ] decode graph: plain residual (HC=1 pass-through), remove indexer/sparse
+- [x] decode graph: plain residual (HC=1 pass-through), remove indexer/sparse
       path, add post_attention_norm, GDN with separate qkv/gate/beta/alpha
-- [ ] kernels: reuse mv_/gemm_/gdn_/moe_/attn_; add post-norm + verify
+- [x] kernels: reuse mv_/gemm_/gdn_/moe_/attn_; add post-norm + verify
       attn_gate ordering (qwen4exp gate is per-head interleaved — same here)
-- [ ] prefill path: adapt decode/prefill/* (drop ple.rs, mtp.rs hooks)
+- [x] prefill path: adapt decode/prefill/* (drop ple.rs, mtp.rs hooks)
+- [x] GPU decode parity + 249.3 tok/s baseline — see §8.2, §8.3
 
-Phase 4 (speculation = the speed):
-- [ ] DSpark loader + draft graph (dflash block-parallel, target taps
+Phase 4 (speculation = the speed) — DONE 2026-12-18, see §9:
+- [x] DSpark loader + draft graph (dflash block-parallel, target taps
       [4,12,20,28,36], confidence head gating)
-- [ ] wire into spec/ machinery (replace MTP draft source)
+- [x] verify window bit-parity + drafter parity vs llama.cpp oracle
+- [x] spec bench 340.9 tok/s (+37% vs baseline, 96% acceptance on loop text)
 - [ ] adaptive block size, margins tuning (bench/PROTOCOL.md B7-style runs)
 
-Phase 5 (vision, later):
-- [ ] mmproj load + vit kernels for SoViT-1152 + minicpmv4_7 projector
-- [ ] image slicing (mtmd minicpmv.cpp reference)
+Phase 5 (vision) — in progress:
+- [x] image slicing (llava-uhd port, mtmd minicpmv.cpp reference) + geometry
+      unit tests
+- [x] mmproj load + CPU reference tower parity (127 tensors, worst rel_l2
+      5.53e-3 vs mtmd dump)
+- [ ] GPU SoViT kernels (reuse vit_* from qwen3vl; verify biases, GELU-erf,
+      patch 14, window-attention merger)
+- [ ] layout integration: suffix tok_embd_sep rows, M-RoPE image positions,
+      VISION_START/END tokens
 
 Hard rules inherited from MAD-Engine CLAUDE.md: no GPU workload while the user
 works; kernel must match CPU reference + KL gate before "faster"; llama.cpp is
@@ -313,3 +320,43 @@ IQ4_XS, f32 KV, single recorded command buffer replayed per token). The greedy
 text degenerates into a repeat loop (no penalties/sampling), which is expected.
 
 Baseline for Phase 4 (DSpark speculation): target 350-600 tok/s.
+
+## 9. Phase 4 — DSpark speculation, GPU-verified (2026-12-18) [X]
+
+Verify window: 4 columns `[anchor, p1, p2, p3]` in one windowed pass
+(`MiniCpmDecoder::window`, WIN_COLS=4), GDN lazy commit via the step word
+`WSTEP_COMMIT=8`, per-GDN-layer `GdnStore {raw f32[4][8192], qkv f32[4][8192],
+ba f32[4][64]}`.
+
+- `minicpm_win_parity` **PASSES**: window samples bit-identical to plain steps
+  (patterns [4,2,0,4,1,3]) under both the conservative matvec
+  (`MV_WAVE4=32 MV_NARROW= MVD=0`) and the default one.
+- `minicpm_win_bisect` shows zero divergence across 40 layers × 4 slots × 4
+  columns (wsnap slots xn|mix|res|ffn).
+- `minicpm_dspark` **PASSES**: the GPU drafter reproduces the llama.cpp oracle
+  proposals exactly (`[13, 1049, 369, 279, 1379, 10919, 364, 1141, 11751, 11,
+  9338, 11, 279, 220, 16]`), conf worst |Δ| 0.005, l_out rel-L2 0.019 (f16 KV
+  + softmax noise).
+
+Two bugs killed the first `draft_run` runs (page fault at VA 0x30c000):
+
+1. `dspark_m.comp` / `dspark_reduce.comp` built buffer references from the raw
+   row offset (`F16R(tok·272)`) — an ABSOLUTE address, so `w1[11751]` read
+   `0x30c570` (near-null, hence the fault range mismatch vs `0xffff8000_…`
+   buffer VAs). Fixed by adding `uint64_t(p.w1)` (commit e924759).
+2. `MArgs` put a `u32` between two `u64`s; with `GL_EXT_scalar_block_layout`
+   (packed push blocks) that shifted `m` by 4 bytes. Fields reordered
+   `{w1, m, tok, pad}` — 8-byte fields first is the tree-wide convention.
+
+Accept rule (`MiniCpmSpec::round`): column i verifies draft `p_{i+1}` for
+i < 3; the last column's sample is the bonus token after p3 and always joins.
+
+### 9.1 Spec bench (RX 7900 XTX, 2026-12-18)
+
+`minicpm_spec_bench`: 129 tokens in 0.378 s → **340.9 tok/s** vs 249.3
+baseline (**+37%**), acceptance drafted 99 / accepted 95 (**96%**, mean
+3.88/round, confirmed_at [33, 31, 31]), per round: draft 6.2 ms, window
+6.7 ms, inject 0.2 ms. The repeat-loop text flatters acceptance; real text
+will be lower. Draft is now ~48% of the round — the markov stage (15 ×
+full-vocab w2 matvec, 15 × 67 MB reads) is its bulk; further gains would come
+from trimming that or from window cost.
