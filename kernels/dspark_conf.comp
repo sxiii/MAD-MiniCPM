@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DSpark confidence head: conf[i] = sigmoid(conf_proj · [hids_i ; m_i] + b), conf_proj f16[2304]
+// (first 2048 dims on the post-output-norm hidden, last 256 on the markov vector of the chain's
+// prev). One workgroup of 256 threads per slot.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf hids; // f32[15 * 2048]
+    F32Buf m;    // f32[15 * 256]
+    F16Buf cw;   // f16[2304]
+    F32Buf conf; // out f32[15]
+    float cb;    // conf_proj.bias[0]
+    uint pad;
+} p;
+shared float red[8];
+void main() {
+    uint i = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationIndex;
+    float acc = 0.0;
+    for (uint j = t; j < 2048u; j += 256u) {
+        acc += p.hids.v[i * 2048u + j] * float(p.cw.v[j]);
+    }
+    for (uint j = t; j < 256u; j += 256u) {
+        acc += p.m.v[i * 256u + j] * float(p.cw.v[2048u + j]);
+    }
+    float s = subgroupAdd(acc);
+    if (subgroupElect()) red[gl_SubgroupID] = s;
+    barrier();
+    if (t == 0u) {
+        float tot = 0.0;
+        for (uint g = 0u; g < 8u; g++) tot += red[g];
+        p.conf.v[i] = 1.0 / (1.0 + exp(-(tot + p.cb)));
+    }
+}

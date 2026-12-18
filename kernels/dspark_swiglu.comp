@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DSpark FFN activation: h[c][k] = silu(g[c][k]) · u[c][k]. Grid [n / 256, cols], 256 threads.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf g;
+    F32Buf u;
+    F32Buf h;
+    uint n;  // 6144
+    uint pad;
+} p;
+void main() {
+    uint k = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    uint o = gl_WorkGroupID.y * p.n + k;
+    float g = p.g.v[o];
+    p.h.v[o] = g / (1.0 + exp(-g)) * p.u.v[o];
+}

@@ -1,0 +1,870 @@
+//! MiniCPM-V 4.7 DSpark drafter on the GPU (phase 4) — the draft half of speculative decoding:
+//! target feature taps → injected K/V → one 15-column noise block → per-column LM head → the
+//! sequential Markov bias chain → proposals + confidences.
+//!
+//! The math mirrors `reference::dspark` (which matches llama.cpp's `dspark.cpp` bit-for-bit on the
+//! CPU, see `crates/reference/tests/dspark_parity.rs`):
+//! - inject: `g = enc_norm(fc · feats)`; per layer `K = rope256(knorm(wk · g))`, `V = wv · g`,
+//!   stored **f16** (llama.cpp keeps its KV cache in fp16 and attention reads it back);
+//! - block: 5 dense layers over the anchor + 14 mask embeddings, full-head NeoX rope over 256 dims
+//!   (the drafter's degenerate M-RoPE sections only select the temporal position — see
+//!   `kernels/inc/rope256.glsl`), non-causal attention over the ctx cells + the whole block;
+//! - head: the target's Q6_K LM head, one multi-column mat-vec (the weights are read once for all
+//!   15 columns, bit-identical to 15 single-column calls);
+//! - Markov chain (greedy, `sample_from_anchor`): every slot's logits get the `w2 · w1[prev]` bias,
+//!   `prev` starts at the anchor; confidence on `[hidden_i ; w1[prev_i]]`.
+//!
+//! All projections run on [`MatVec`] (exact weight decoding, f32 activations — the same kernels and
+//! the same summation order as the target decoder's step), so the only precision losses against the
+//! CPU reference are the f16 K/V (which llama.cpp also has) and the online-softmax attention.
+//!
+//! Recording: [`DsparkDrafter::inject_into`] / [`DsparkDrafter::draft_into`] append to a
+//! [`Recorder`]; the `_run` helpers record-and-run for the parity tests. A serving loop should
+//! record once and replay (the emb / feats buffers are host-written between runs).
+
+use crate::matvec::{unit_weights, Batch, MatVec};
+use crate::weights::DeviceWeights;
+use gguf::{GgmlType, Model, TensorInfo};
+use gpu::{Args, Buffer, Gpu, Heap, Kernel, Recorder, Result, kernels};
+
+/// Draft block: anchor + 14 masked slots.
+pub const BLOCK: u32 = 15;
+/// Drafter layers.
+pub const NL: u32 = 5;
+/// Head dim / q heads / kv heads.
+pub const HEAD: u32 = 256;
+pub const N_Q: u32 = 8;
+pub const N_KV: u32 = 2;
+/// Vocabulary (the target's; the drafter shares its head).
+pub const N_VOCAB: u32 = 248_144;
+/// 256-entry vocab chunks of the argmax partials.
+pub const NCH: u32 = N_VOCAB.div_ceil(256);
+
+fn miss(e: gguf::Error) -> gpu::Error {
+    gpu::Error::Missing(e.to_string())
+}
+
+/// `y = rms_norm(x) · w` over `cols` rows of 2048 (same layout as the target decoder's).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RmsArgs {
+    x: u64,
+    w: u64,
+    y: u64,
+    eps: f32,
+    pad: u32,
+}
+unsafe impl Args for RmsArgs {}
+
+/// `res += y` over `cols × n`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AxpyArgs {
+    res: u64,
+    y: u64,
+    n: u32,
+    pad: u32,
+}
+unsafe impl Args for AxpyArgs {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InjectArgs {
+    kf: u64,
+    vf: u64,
+    kn: u64,
+    kc: u64,
+    vc: u64,
+    ctx: u32,
+    pos: u32,
+    eps: f32,
+    rope_scale: f32,
+}
+unsafe impl Args for InjectArgs {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PrepArgs {
+    qf: u64,
+    kf: u64,
+    vf: u64,
+    qn: u64,
+    kn: u64,
+    q: u64,
+    kb: u64,
+    vb: u64,
+    pos0: u32,
+    eps: f32,
+    rope_scale: f32,
+    pad: u32,
+}
+unsafe impl Args for PrepArgs {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AttnArgs {
+    q: u64,
+    kc: u64,
+    vc: u64,
+    kb: u64,
+    vb: u64,
+    o: u64,
+    nctx: u32,
+    kv_off: u32,
+    scale: f32,
+    pad: f32,
+}
+unsafe impl Args for AttnArgs {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SwigluArgs {
+    g: u64,
+    u: u64,
+    h: u64,
+    n: u32,
+    pad: u32,
+}
+unsafe impl Args for SwigluArgs {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MArgs {
+    w1: u64,
+    tok: u32,
+    m: u64,
+    pad: u32,
+}
+unsafe impl Args for MArgs {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ArgmaxArgs {
+    logits: u64,
+    bias: u64,
+    part: u64,
+    i: u32,
+    n: u32,
+    nch: u32,
+    pad: u32,
+}
+unsafe impl Args for ArgmaxArgs {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ReduceArgs {
+    part: u64,
+    prop: u64,
+    w1: u64,
+    m: u64,
+    i: u32,
+    nch: u32,
+    pad: u32,
+}
+unsafe impl Args for ReduceArgs {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ConfArgs {
+    hids: u64,
+    m: u64,
+    cw: u64,
+    conf: u64,
+    cb: f32,
+    pad: u32,
+}
+unsafe impl Args for ConfArgs {}
+
+/// The drafter's weights on the device (all Q8_0 except the f32 norms and the f16 conf head).
+#[derive(Clone, Copy)]
+struct DW {
+    fc: u64,
+    enc_n: u64,
+    out_n: u64,
+    /// The five k-norms packed into one f32[5·256] (the inject kernel's single base).
+    kn5: u64,
+    an: [u64; 5],
+    fnorm: [u64; 5],
+    q: [u64; 5],
+    k: [u64; 5],
+    v: [u64; 5],
+    o: [u64; 5],
+    qn: [u64; 5],
+    kn: [u64; 5],
+    gate: [u64; 5],
+    up: [u64; 5],
+    down: [u64; 5],
+    w1: u64,
+    w2: u64,
+    cw: u64,
+    cb: f32,
+}
+
+impl DW {
+    fn open(dft: &DeviceWeights) -> Result<DW> {
+        let a = |n: &str, dims: &[u64], ty: GgmlType| -> Result<u64> {
+            let t = dft
+                .get(n)
+                .ok_or_else(|| gpu::Error::Missing(format!("drafter: {n}")))?;
+            assert_eq!(&t.dims, dims, "{n}");
+            assert_eq!(t.ty, ty, "{n}");
+            Ok(t.addr)
+        };
+        let q8 = |n: &str, dims: &[u64]| a(n, dims, GgmlType::Q8_0);
+        let f32t = |n: &str, dims: &[u64]| a(n, dims, GgmlType::F32);
+        let mut d = DW {
+            fc: q8("fc.weight", &[10240, 2048])?,
+            enc_n: f32t("enc.output_norm.weight", &[2048])?,
+            out_n: f32t("output_norm.weight", &[2048])?,
+            kn5: 0,
+            an: [0; 5],
+            fnorm: [0; 5],
+            q: [0; 5],
+            k: [0; 5],
+            v: [0; 5],
+            o: [0; 5],
+            qn: [0; 5],
+            kn: [0; 5],
+            gate: [0; 5],
+            up: [0; 5],
+            down: [0; 5],
+            w1: q8("markov_w1.weight", &[256, N_VOCAB as u64])?,
+            w2: q8("markov_w2.weight", &[256, N_VOCAB as u64])?,
+            cw: 0,
+            cb: 0.0,
+        };
+        for il in 0..5usize {
+            let p = |s: &str| format!("blk.{il}.{s}.weight");
+            d.an[il] = f32t(&p("attn_norm"), &[2048])?;
+            d.fnorm[il] = f32t(&p("ffn_norm"), &[2048])?;
+            d.q[il] = q8(&p("attn_q"), &[2048, 2048])?;
+            d.k[il] = q8(&p("attn_k"), &[2048, 512])?;
+            d.v[il] = q8(&p("attn_v"), &[2048, 512])?;
+            d.o[il] = q8(&p("attn_output"), &[2048, 2048])?;
+            d.qn[il] = f32t(&p("attn_q_norm"), &[256])?;
+            d.kn[il] = f32t(&p("attn_k_norm"), &[256])?;
+            d.gate[il] = q8(&p("ffn_gate"), &[2048, 6144])?;
+            d.up[il] = q8(&p("ffn_up"), &[2048, 6144])?;
+            d.down[il] = q8(&p("ffn_down"), &[6144, 2048])?;
+        }
+        let cw = dft.get("conf_proj.weight").ok_or(gpu::Error::Missing("conf_proj".into()))?;
+        assert_eq!(cw.dims, vec![2304]);
+        assert_eq!(cw.ty, GgmlType::F16);
+        d.cw = cw.addr;
+        Ok(d)
+    }
+}
+
+/// One draft round's output: the 15 proposals and their confidences.
+pub struct DsparkOut {
+    pub proposals: Vec<u32>,
+    pub conf: Vec<f32>,
+}
+
+pub struct DsparkDrafter<'g> {
+    gpu: &'g Gpu,
+    model: &'g Model,
+    embd: TensorInfo,
+    mask: u32,
+    eps: f32,
+    rope_scale: f32,
+    mv: MatVec,
+    w: DW,
+    head_ty: GgmlType,
+    head: u64,
+    ctx: u32,
+    timed: bool,
+    arena: gpu::Arena,
+    emb: Buffer,
+    feats: Buffer,
+    // device addresses
+    kc: u64,
+    vc: u64,
+    res: u64,
+    xn: u64,
+    pf: u64,
+    qf: u64,
+    kf: u64,
+    vf: u64,
+    q: u64,
+    kb: u64,
+    vb: u64,
+    o: u64,
+    attn: u64,
+    gate: u64,
+    up: u64,
+    h: u64,
+    dn: u64,
+    hids: u64,
+    g0: u64,
+    gg: u64,
+    ik: u64,
+    iv: u64,
+    logits: u64,
+    bias: u64,
+    part: u64,
+    mbuf: u64,
+    prop: u64,
+    conf: u64,
+    rms: Kernel,
+    axpy: Kernel,
+    k_inject: Kernel,
+    k_prep: Kernel,
+    k_attn: Kernel,
+    k_swiglu: Kernel,
+    k_m: Kernel,
+    k_argmax: Kernel,
+    k_reduce: Kernel,
+    k_conf: Kernel,
+}
+
+impl<'g> DsparkDrafter<'g> {
+    /// `tgt` / `dft` are the target's and the drafter's [`DeviceWeights`] (loaded separately — the
+    /// `blk.*` names collide, so they are never merged). `ctx` cells of injected K/V.
+    pub fn new(
+        gpu: &'g Gpu,
+        tmodel: &'g Model,
+        tgt: &DeviceWeights,
+        dmodel: &'g Model,
+        dft: &DeviceWeights,
+        ctx: u32,
+        timed: bool,
+    ) -> Result<DsparkDrafter<'g>> {
+        assert!(ctx >= BLOCK as u32, "ctx must hold the block cells");
+        let embd = tmodel
+            .tensor("token_embd.weight")
+            .cloned()
+            .ok_or_else(|| gpu::Error::Missing("token_embd.weight".into()))?;
+        let head = tgt.get("output.weight").ok_or(gpu::Error::Missing("output".into()))?;
+        assert_eq!(head.dims, vec![2048, N_VOCAB as u64]);
+        let mask = dmodel.kv_u64("tokenizer.ggml.mask_token_id").map_err(miss)? as u32;
+        let eps = dmodel.kv_f64("dflash.attention.layer_norm_rms_epsilon").map_err(miss)? as f32;
+        let rope_base = dmodel.kv_f64("dflash.rope.freq_base").map_err(miss)? as f32;
+        let rope_dim = dmodel
+            .kv("dflash.rope.dimension_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(dmodel.kv_u64("dflash.attention.key_length").map_err(miss)? as u64) as usize;
+        assert_eq!(rope_dim, HEAD as usize, "drafter rope is full-head");
+        let rope_scale = (rope_base as f64).powf(-2.0 / HEAD as f64) as f32;
+
+        let mut w = DW::open(dft)?;
+        // the conf bias is one scalar; read it on the host from the file (f32 or f16)
+        let cbt = dmodel
+            .tensor("conf_proj.bias")
+            .ok_or_else(|| gpu::Error::Missing("conf_proj.bias".into()))?;
+        assert_eq!(cbt.dims, vec![1]);
+        w.cb = quant::dequantize_rows(dmodel, cbt, 0, 1)[0];
+
+        // memory plan
+        let f16c = |n: u64| n * 2;
+        let kv_b = f16c(NL as u64 * ctx as u64 * 2 * HEAD as u64);
+        let col = |n: u64, w_: u64| n * w_ * 4;
+        let scratch_b = col(BLOCK as u64, 2048) * 9 // res xn pf qf q o attn dn hids
+            + col(BLOCK as u64, 512) * 2 // kf vf
+            + f16c(col(BLOCK as u64, 512) / 2) // kb vb
+            + col(BLOCK as u64, 6144) * 3 // gate up h
+            + col(1, 2048) * 2 // g0 gg
+            + col(1, 512) * 2 * NL as u64 // ik iv (per layer)
+            + col(NL as u64, 256) // kn5
+            + col(BLOCK as u64, N_VOCAB as u64) // logits
+            + col(1, N_VOCAB as u64) // bias
+            + BLOCK as u64 * NCH as u64 * 2 * 4 // part
+            + col(BLOCK as u64 + 1, 256) // mbuf
+            + 128 + 128; // prop conf
+        let slack = 1 << 20;
+        gpu.check_budget(Heap::Device, kv_b * 2 + scratch_b + slack, 1 << 28)?;
+        let mut arena = gpu.arena(Heap::Device, kv_b * 2 + scratch_b + slack)?;
+        let mut a = |sz: u64| arena.alloc(sz).map(|s| s.addr);
+
+        w.kn5 = a(col(NL as u64, 256))?;
+        let kc = a(kv_b)?;
+        let vc = a(kv_b)?;
+        let res = a(col(BLOCK as u64, 2048))?;
+        let xn = a(col(BLOCK as u64, 2048))?;
+        let pf = a(col(BLOCK as u64, 2048))?;
+        let qf = a(col(BLOCK as u64, 2048))?;
+        let q = a(col(BLOCK as u64, 2048))?;
+        let o = a(col(BLOCK as u64, 2048))?;
+        let attn = a(col(BLOCK as u64, 2048))?;
+        let dn = a(col(BLOCK as u64, 2048))?;
+        let hids = a(col(BLOCK as u64, 2048))?;
+        let kf = a(col(BLOCK as u64, 512))?;
+        let vf = a(col(BLOCK as u64, 512))?;
+        let kb = a(f16c(col(BLOCK as u64, 512) / 2))?;
+        let vb = a(f16c(col(BLOCK as u64, 512) / 2))?;
+        let gate = a(col(BLOCK as u64, 6144))?;
+        let up = a(col(BLOCK as u64, 6144))?;
+        let h = a(col(BLOCK as u64, 6144))?;
+        let g0 = a(col(1, 2048))?;
+        let gg = a(col(1, 2048))?;
+        let ik = a(col(NL as u64, 512))?;
+        let iv = a(col(NL as u64, 512))?;
+        let logits = a(col(BLOCK as u64, N_VOCAB as u64))?;
+        let bias = a(col(1, N_VOCAB as u64))?;
+        let part = a(BLOCK as u64 * NCH as u64 * 2 * 4)?;
+        let mbuf = a(col(BLOCK as u64 + 1, 256))?;
+        let prop = a(128)?;
+        let conf = a(128)?;
+        let emb = gpu.buffer(Heap::Bar, col(BLOCK as u64, 2048))?;
+        let feats = gpu.buffer(Heap::Bar, col(NL as u64, 2048))?;
+
+        // pack the five k-norms into one contiguous f32[5·256]
+        {
+            let kn5 = w.kn5;
+            let arena_buf = &arena.buffer;
+            let base = arena_buf.addr;
+            gpu.once(|r| {
+                for il in 0..5usize {
+                    let t = dft.get(&format!("blk.{il}.attn_k_norm.weight")).unwrap();
+                    r.copy(
+                        &dft.arenas[t.arena].buffer,
+                        t.offset,
+                        arena_buf,
+                        kn5 - base + il as u64 * 256 * 4,
+                        256 * 4,
+                    );
+                }
+            })?;
+        }
+
+        Ok(DsparkDrafter {
+            gpu,
+            model: tmodel,
+            embd,
+            mask,
+            eps,
+            rope_scale,
+            mv: MatVec::new(gpu)?,
+            w,
+            head_ty: head.ty,
+            head: head.addr,
+            ctx,
+            timed,
+            arena,
+            emb,
+            feats,
+            kc,
+            vc,
+            res,
+            xn,
+            pf,
+            qf,
+            kf,
+            vf,
+            q,
+            kb,
+            vb,
+            o,
+            attn,
+            gate,
+            up,
+            h,
+            dn,
+            hids,
+            g0,
+            gg,
+            ik,
+            iv,
+            logits,
+            bias,
+            part,
+            mbuf,
+            prop,
+            conf,
+            rms: gpu.kernel("rms", kernels::RMS, 32, &[])?,
+            axpy: gpu.kernel("axpy", kernels::AXPY, 32, &[])?,
+            k_inject: gpu.kernel("dspark_inject", kernels::DSPARK_INJECT, 32, &[])?,
+            k_prep: gpu.kernel("dspark_prep", kernels::DSPARK_PREP, 32, &[])?,
+            k_attn: gpu.kernel("dspark_attn", kernels::DSPARK_ATTN, 32, &[])?,
+            k_swiglu: gpu.kernel("dspark_swiglu", kernels::DSPARK_SWIGLU, 32, &[])?,
+            k_m: gpu.kernel("dspark_m", kernels::DSPARK_M, 32, &[])?,
+            k_argmax: gpu.kernel("dspark_argmax", kernels::DSPARK_ARGMAX, 32, &[])?,
+            k_reduce: gpu.kernel("dspark_reduce", kernels::DSPARK_REDUCE, 32, &[])?,
+            k_conf: gpu.kernel("dspark_conf", kernels::DSPARK_CONF, 32, &[])?,
+        })
+    }
+
+    fn base(&self) -> u64 {
+        self.arena.buffer.addr
+    }
+
+    /// A mat-vec with the lanes-per-row override for shapes whose unit count is not a power of two
+    /// (`fc` K = 10240 → 160 units, `ffn_down` K = 6144 → 96; 16 matches `default_lpr`'s Q8_0 rule).
+    fn mv(
+        &mut self,
+        r: &mut Recorder<'_>,
+        ty: GgmlType,
+        w: u64,
+        k: u64,
+        rows: u32,
+        x: u64,
+        y: u64,
+        bt: &Batch,
+    ) {
+        let units = k / unit_weights(ty);
+        let save = self.mv.lpr_override;
+        if !units.is_power_of_two() {
+            self.mv.lpr_override = Some(16);
+        }
+        self.mv.record_batch(r, ty, w, k, rows, x, y, bt);
+        self.mv.lpr_override = save;
+    }
+
+    fn rms(&self, r: &mut Recorder<'_>, x: u64, w: u64, y: u64, cols: u32) {
+        r.dispatch(
+            &self.rms,
+            [1, cols, 1],
+            &RmsArgs {
+                x,
+                w,
+                y,
+                eps: self.eps,
+                pad: 0,
+            },
+        );
+        r.barrier();
+    }
+
+    fn axpy(&self, r: &mut Recorder<'_>, y: u64, cols: u32) {
+        r.dispatch(
+            &self.axpy,
+            [8, cols, 1],
+            &AxpyArgs {
+                res: self.res,
+                y,
+                n: 2048,
+                pad: 0,
+            },
+        );
+        r.barrier();
+    }
+
+    /// Inject one committed token's target features (5 × 2048, tap order) at cache cell `pos`.
+    /// `feats` is a device address (the target's tap buffer in serving, the BAR staging buffer in
+    /// the parity tests).
+    pub fn inject_into(&mut self, r: &mut Recorder<'_>, feats: u64, pos: u32) {
+        let w = self.w;
+        let (g0, gg, ik, iv) = (self.g0, self.gg, self.ik, self.iv);
+        self.mv(r, GgmlType::Q8_0, w.fc, 10240, 2048, feats, g0, &Batch::ONE);
+        r.barrier();
+        self.rms(r, g0, w.enc_n, gg, 1);
+        for il in 0..NL as usize {
+            self.mv(r, GgmlType::Q8_0, w.k[il], 2048, 512, gg, ik + il as u64 * 512 * 4, &Batch::ONE);
+            self.mv(r, GgmlType::Q8_0, w.v[il], 2048, 512, gg, iv + il as u64 * 512 * 4, &Batch::ONE);
+        }
+        r.barrier();
+        r.dispatch(
+            &self.k_inject,
+            [NL, N_KV, 1],
+            &InjectArgs {
+                kf: self.ik,
+                vf: self.iv,
+                kn: self.w.kn5,
+                kc: self.kc,
+                vc: self.vc,
+                ctx: self.ctx,
+                pos,
+                eps: self.eps,
+                rope_scale: self.rope_scale,
+            },
+        );
+        r.barrier();
+    }
+
+    /// One draft round: the 15-column block over the embeddings in [`DsparkDrafter::emb`]
+    /// (column 0 = anchor, 1..14 = mask, host-written), attention over the `nctx` injected cells,
+    /// the head, and the 15-step Markov chain. `anchor` seeds the chain's first `prev`.
+    pub fn draft_into(&mut self, r: &mut Recorder<'_>, pos0: u32, nctx: u32, anchor: u32) {
+        let cols = BLOCK;
+        let w = self.w;
+        let c15 = Batch::cols(cols, 2048, 2048);
+        // res = emb
+        r.copy(
+            &self.emb,
+            0,
+            &self.arena.buffer,
+            self.res - self.base(),
+            BLOCK as u64 * 2048 * 4,
+        );
+        r.barrier();
+        for il in 0..NL as usize {
+            self.rms(r, self.res, w.an[il], self.xn, cols);
+            self.mv(r, GgmlType::Q8_0, w.q[il], 2048, 2048, self.xn, self.qf, &c15);
+            self.mv(
+                r,
+                GgmlType::Q8_0,
+                w.k[il],
+                2048,
+                512,
+                self.xn,
+                self.kf,
+                &Batch::cols(cols, 2048, 512),
+            );
+            self.mv(
+                r,
+                GgmlType::Q8_0,
+                w.v[il],
+                2048,
+                512,
+                self.xn,
+                self.vf,
+                &Batch::cols(cols, 2048, 512),
+            );
+            r.barrier();
+            r.dispatch(
+                &self.k_prep,
+                [12, cols, 1],
+                &PrepArgs {
+                    qf: self.qf,
+                    kf: self.kf,
+                    vf: self.vf,
+                    qn: w.qn[il],
+                    kn: w.kn[il],
+                    q: self.q,
+                    kb: self.kb,
+                    vb: self.vb,
+                    pos0,
+                    eps: self.eps,
+                    rope_scale: self.rope_scale,
+                    pad: 0,
+                },
+            );
+            r.barrier();
+            r.dispatch(
+                &self.k_attn,
+                [cols, N_Q, 1],
+                &AttnArgs {
+                    q: self.q,
+                    kc: self.kc,
+                    vc: self.vc,
+                    kb: self.kb,
+                    vb: self.vb,
+                    o: self.o,
+                    nctx,
+                    kv_off: il as u32 * self.ctx,
+                    scale: 1.0 / (HEAD as f32).sqrt(),
+                    pad: 0.0,
+                },
+            );
+            r.barrier();
+            self.mv(r, GgmlType::Q8_0, w.o[il], 2048, 2048, self.o, self.attn, &c15);
+            r.barrier();
+            self.axpy(r, self.attn, cols);
+            self.rms(r, self.res, w.fnorm[il], self.pf, cols);
+            self.mv(
+                r,
+                GgmlType::Q8_0,
+                w.gate[il],
+                2048,
+                6144,
+                self.pf,
+                self.gate,
+                &Batch::cols(cols, 2048, 6144),
+            );
+            self.mv(
+                r,
+                GgmlType::Q8_0,
+                w.up[il],
+                2048,
+                6144,
+                self.pf,
+                self.up,
+                &Batch::cols(cols, 2048, 6144),
+            );
+            r.barrier();
+            r.dispatch(
+                &self.k_swiglu,
+                [24, cols, 1],
+                &SwigluArgs {
+                    g: self.gate,
+                    u: self.up,
+                    h: self.h,
+                    n: 6144,
+                    pad: 0,
+                },
+            );
+            r.barrier();
+            self.mv(
+                r,
+                GgmlType::Q8_0,
+                w.down[il],
+                6144,
+                2048,
+                self.h,
+                self.dn,
+                &Batch::cols(cols, 6144, 2048),
+            );
+            r.barrier();
+            self.axpy(r, self.dn, cols);
+        }
+        self.rms(r, self.res, w.out_n, self.hids, cols);
+        // the target's Q6_K head, one multi-column pass
+        self.mv(
+            r,
+            self.head_ty,
+            self.head,
+            2048,
+            N_VOCAB,
+            self.hids,
+            self.logits,
+            &Batch::cols(cols, 2048, N_VOCAB),
+        );
+        r.barrier();
+        // the Markov chain: m_0 = w1[anchor]; per slot: bias = w2·m, argmax(logits + bias),
+        // the reduce writes the proposal and gathers the next m
+        r.dispatch(
+            &self.k_m,
+            [1, 1, 1],
+            &MArgs {
+                w1: w.w1,
+                tok: anchor,
+                m: self.mbuf,
+                pad: 0,
+            },
+        );
+        r.barrier();
+        for i in 0..BLOCK {
+            self.mv(
+                r,
+                GgmlType::Q8_0,
+                w.w2,
+                256,
+                N_VOCAB,
+                self.mbuf + i as u64 * 256 * 4,
+                self.bias,
+                &Batch::ONE,
+            );
+            r.barrier();
+            r.dispatch(
+                &self.k_argmax,
+                [NCH, 1, 1],
+                &ArgmaxArgs {
+                    logits: self.logits,
+                    bias: self.bias,
+                    part: self.part,
+                    i,
+                    n: N_VOCAB,
+                    nch: NCH,
+                    pad: 0,
+                },
+            );
+            r.barrier();
+            r.dispatch(
+                &self.k_reduce,
+                [1, 1, 1],
+                &ReduceArgs {
+                    part: self.part,
+                    prop: self.prop,
+                    w1: w.w1,
+                    m: self.mbuf + (i + 1) as u64 * 256 * 4,
+                    i,
+                    nch: NCH,
+                    pad: 0,
+                },
+            );
+            r.barrier();
+        }
+        r.dispatch(
+            &self.k_conf,
+            [cols, 1, 1],
+            &ConfArgs {
+                hids: self.hids,
+                m: self.mbuf,
+                cw: w.cw,
+                conf: self.conf,
+                cb: self.w.cb,
+                pad: 0,
+            },
+        );
+        r.barrier();
+    }
+
+    /// Records-and-runs one inject from host features (the parity path; serving injects straight
+    /// from the target's tap buffer with [`DsparkDrafter::inject_into`]).
+    pub fn inject_run(&mut self, feats: &[f32], pos: u32) -> Result<()> {
+        assert_eq!(feats.len(), NL as usize * 2048);
+        // SAFETY: the GPU is idle between runs.
+        let b = unsafe { self.feats.bytes_mut() };
+        for (i, v) in feats.iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let addr = self.feats.addr;
+        let mut r = self.gpu.record(self.timed)?;
+        self.inject_into(&mut r, addr, pos);
+        self.gpu.run(&r.finish()?)?;
+        Ok(())
+    }
+
+    /// One draft round from the host: dequantises the anchor's and the mask's embedding rows into
+    /// the emb buffer, records and runs the round, downloads the proposals and confidences.
+    pub fn draft_run(&mut self, anchor: u32, pos0: u32, nctx: u32) -> Result<DsparkOut> {
+        assert!(nctx + BLOCK as u32 <= self.ctx, "context overflow");
+        let rows = quant::dequantize_rows(self.model, &self.embd, anchor as u64, 1);
+        let mrow = quant::dequantize_rows(self.model, &self.embd, self.mask as u64, 1);
+        // SAFETY: the GPU is idle between runs.
+        let b = unsafe { self.emb.bytes_mut() };
+        b[0..rows.len() * 4].copy_from_slice(
+            bytemap(&rows),
+        );
+        for c in 1..BLOCK as usize {
+            let o = c * 2048 * 4;
+            b[o..o + mrow.len() * 4].copy_from_slice(bytemap(&mrow));
+        }
+        let mut r = self.gpu.record(self.timed)?;
+        self.draft_into(&mut r, pos0, nctx, anchor);
+        self.gpu.run(&r.finish()?)?;
+        let mut pb = [0u8; BLOCK as usize * 4];
+        self.gpu
+            .download(&self.arena.buffer, self.prop - self.base(), &mut pb)?;
+        let mut cb = [0u8; BLOCK as usize * 4];
+        self.gpu
+            .download(&self.arena.buffer, self.conf - self.base(), &mut cb)?;
+        Ok(DsparkOut {
+            proposals: pb
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+            conf: cb
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+        })
+    }
+
+    /// The residual stream after the last drafter layer (parity bisection): f32[15][2048].
+    pub fn dump_res(&self) -> Result<Vec<f32>> {
+        let mut b = vec![0u8; BLOCK as usize * 2048 * 4];
+        self.gpu
+            .download(&self.arena.buffer, self.res - self.base(), &mut b)?;
+        Ok(b
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect())
+    }
+
+    pub fn destroy(self) {
+        for k in [
+            self.rms,
+            self.axpy,
+            self.k_inject,
+            self.k_prep,
+            self.k_attn,
+            self.k_swiglu,
+            self.k_m,
+            self.k_argmax,
+            self.k_reduce,
+            self.k_conf,
+        ] {
+            self.gpu.destroy_kernel(k);
+        }
+        self.mv.destroy(self.gpu);
+        self.gpu.free(self.emb);
+        self.gpu.free(self.feats);
+        self.gpu.free(self.arena.buffer);
+    }
+}
+
+fn bytemap(v: &[f32]) -> &[u8] {
+    // SAFETY: f32 and u8 have the same size/alignment; the slice is only read.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) }
+}

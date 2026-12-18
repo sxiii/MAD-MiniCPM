@@ -1,0 +1,59 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DSpark block attention, one (column, q head): online softmax over the injected ctx cells
+// (the drafter's fp16 cache, cells 0..nctx) then the 15 block cells — non-causal within the
+// block, causal-free over everything (llama_set_causal_attn(false)), kq_scale = 1/16.
+// One workgroup of 256 threads = the head's 256 dims; q head h reads kv head h / 4.
+// TODO: tile the ctx loop (8 cells per barrier round) for long contexts — one reduction per cell
+// is fine for the parity rounds and short contexts, not for 4k+.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf q;    // f32[15 * 2048] roped queries
+    F16Buf kc;   // f16 [5][ctx][2][256] ctx cache (this layer's slice via kv_off)
+    F16Buf vc;
+    F16Buf kb;   // f16 [15][2][256] block keys
+    F16Buf vb;   // f16 [15][2][256] block values
+    F32Buf o;    // out f32[15 * 2048]
+    uint nctx;   // ctx cells before the block
+    uint kv_off; // this layer's first cache cell (layer · ctx)
+    float scale; // 1/16
+    float pad;
+} p;
+shared float red[8];
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float s = 0.0;
+    for (uint g = 0u; g < 8u; g++) s += red[g];
+    barrier();
+    return s;
+}
+void main() {
+    uint col = gl_WorkGroupID.x, h = gl_WorkGroupID.y, i = gl_LocalInvocationIndex;
+    uint hk = h / 4u;
+    float qd = p.q.v[col * 2048u + h * 256u + i];
+    float m = -1e30f, l = 0.0f, acc = 0.0f;
+    for (uint c = 0u; c < p.nctx; c++) {
+        uint o = ((p.kv_off + c) * 2u + hk) * 256u + i;
+        float s = wg_sum(qd * float(p.kc.v[o])) * p.scale;
+        float mn = max(m, s);
+        float corr = exp(m - mn);
+        float e = exp(s - mn);
+        l = l * corr + e;
+        acc = acc * corr + e * float(p.vc.v[o]);
+        m = mn;
+    }
+    for (uint b = 0u; b < 15u; b++) {
+        uint o = (b * 2u + hk) * 256u + i;
+        float s = wg_sum(qd * float(p.kb.v[o])) * p.scale;
+        float mn = max(m, s);
+        float corr = exp(m - mn);
+        float e = exp(s - mn);
+        l = l * corr + e;
+        acc = acc * corr + e * float(p.vb.v[o]);
+        m = mn;
+    }
+    p.o.v[col * 2048u + h * 256u + i] = acc / l;
+}

@@ -1,0 +1,69 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DSpark markov chain, per step, one workgroup: global argmax over the chunk partials of slot i
+// -> the proposal prop_i (and the chain's next prev); then gathers m_{i+1} = dequant(w1[prop_i])
+// into the next mbuf row so the next step's bias mat-vec can start. Largest value, lower index
+// on ties (matches the chunk kernel and ggml_argmax).
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf part;   // u32[15 * nch * 2] chunk partials of all slots
+    U32Buf prop;   // out u32[15] proposals (= next prev)
+    U8Buf w1;      // markov_w1.weight, Q8_0 [248144][256]
+    F32Buf m;      // out f32[256] (mbuf row i+1)
+    uint i;        // block slot
+    uint nch;      // chunk count
+    uint pad;
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer F16R { float16_t v[]; };
+shared float sval[8];
+shared uint sidx[8];
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    float v = -1e30f;
+    uint idx = 0xffffffffu;
+    for (uint k = t; k < p.nch; k += 256u) {
+        uint o = (p.i * p.nch + k) * 2u;
+        float cv = uintBitsToFloat(p.part.v[o]);
+        uint ci = p.part.v[o + 1u];
+        if (cv > v || (cv == v && ci < idx)) {
+            v = cv;
+            idx = ci;
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = subgroupShuffleDown(v, off);
+        uint oi = subgroupShuffleDown(idx, off);
+        if (ov > v || (ov == v && oi < idx)) {
+            v = ov;
+            idx = oi;
+        }
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        sval[gl_SubgroupID] = v;
+        sidx[gl_SubgroupID] = idx;
+    }
+    barrier();
+    if (t == 0u) {
+        float bv = sval[0];
+        uint bi = sidx[0];
+        for (uint g = 1u; g < 8u; g++) {
+            if (sval[g] > bv || (sval[g] == bv && sidx[g] < bi)) {
+                bv = sval[g];
+                bi = sidx[g];
+            }
+        }
+        p.prop.v[p.i] = bi;
+        sidx[0] = bi;
+    }
+    barrier();
+    // gather m_{i+1} = w1[prop_i]: one Q8_0 element per thread
+    uint pk = sidx[0];
+    uint b = t / 32u, lane = t % 32u;
+    uint64_t row = uint64_t(pk) * 272ul + uint64_t(b) * 34ul;
+    float d = float(F16R(row).v[0]);
+    uint q = U8Buf(row + 2ul).v[lane];
+    p.m.v[t] = d * float(int(q) - int(q >= 128u) * 256);
+}

@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DSpark markov chain, per step: chunk argmax of col = logits[i] + bias over the vocab.
+// One workgroup of 256 threads per 256-entry chunk; largest value first, lower index on ties
+// (llama.cpp's ggml_argmax). Partials: part[2c] = f32 bits of the chunk max, part[2c+1] = index.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf logits; // f32[15 * 248144], column i at i · n
+    F32Buf bias;   // f32[248144]
+    U32Buf part;   // out u32[2 * nch]
+    uint i;        // block slot
+    uint n;        // vocab
+    uint nch;      // ceil(n / 256)
+    uint pad;
+} p;
+shared float sval[8];
+shared uint sidx[8];
+void main() {
+    uint c = gl_WorkGroupID.x;
+    uint k = c * 256u + gl_LocalInvocationIndex;
+    float v = -1e30f;
+    uint idx = 0xffffffffu;
+    if (k < p.n) {
+        v = p.logits.v[p.i * p.n + k] + p.bias.v[k];
+        idx = k;
+    }
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = subgroupShuffleDown(v, off);
+        uint oi = subgroupShuffleDown(idx, off);
+        if (ov > v || (ov == v && oi < idx)) {
+            v = ov;
+            idx = oi;
+        }
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        sval[gl_SubgroupID] = v;
+        sidx[gl_SubgroupID] = idx;
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        float bv = sval[0];
+        uint bi = sidx[0];
+        for (uint g = 1u; g < 8u; g++) {
+            if (sval[g] > bv || (sval[g] == bv && sidx[g] < bi)) {
+                bv = sval[g];
+                bi = sidx[g];
+            }
+        }
+        uint o = (p.i * p.nch + c) * 2u;
+        p.part.v[o] = floatBitsToUint(bv);
+        p.part.v[o + 1u] = bi;
+    }
+}

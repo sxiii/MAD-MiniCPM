@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DSpark markov step helper: m = dequantised Q8_0 row `tok` of markov_w1 (256 f32).
+// Q8_0 row of 256 = 8 blocks of 32 B: f16 d + 32 i8 (272 B). Grid [1], one element per thread.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    U8Buf w1;   // markov_w1.weight, Q8_0 [248144][256]
+    uint tok;   // token id (the chain's prev)
+    F32Buf m;   // out f32[256]
+    uint pad;
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer F16R { float16_t v[]; };
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    uint b = i / 32u, lane = i % 32u;
+    uint64_t row = uint64_t(p.tok) * 272ul + uint64_t(b) * 34ul;
+    float d = float(F16R(row).v[0]);
+    uint q = U8Buf(row + 2ul).v[lane];
+    p.m.v[i] = d * float(int(q) - int(q >= 128u) * 256);
+}

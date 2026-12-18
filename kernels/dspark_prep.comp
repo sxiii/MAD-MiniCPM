@@ -1,0 +1,41 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DSpark block, per column (block position), after the q/k/v projections:
+//   slots 0..7   q head h: q = rope256(rms_norm(qf) · qn)          -> f32 [15][2048]
+//   slots 8..9   k head j: kb = f16(rope256(rms_norm(kf) · kn))    -> f16 [15][512]
+//   slots 10..11 v head j: vb = f16(vf)                            -> f16 [15][512]
+// The block K/V are rounded to f16 because llama.cpp writes them to its fp16 cache and attention
+// reads them back. Grid [12, 15], 256 threads; column c sits at position pos0 + c.
+#include "common.glsl"
+#include "rope256.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf qf;  // f32[15 * 2048]
+    F32Buf kf;  // f32[15 * 512]
+    F32Buf vf;  // f32[15 * 512]
+    F32Buf qn;  // f32[256]
+    F32Buf kn;  // f32[256]
+    F32Buf q;   // out f32[15 * 2048]
+    F16Buf kb;  // out f16[15 * 512]
+    F16Buf vb;  // out f16[15 * 512]
+    uint pos0;
+    float eps;
+    float rope_scale;
+    uint pad;
+} p;
+void main() {
+    uint slot = gl_WorkGroupID.x, col = gl_WorkGroupID.y, i = gl_LocalInvocationIndex;
+    if (slot < 8u) {
+        rope256_table(p.pos0 + col, p.rope_scale);
+        float x = p.qf.v[col * 2048u + slot * 256u + i];
+        p.q.v[col * 2048u + slot * 256u + i] = norm_rope256(x, p.qn.v[i], p.eps);
+    } else if (slot < 10u) {
+        uint hk = slot - 8u;
+        rope256_table(p.pos0 + col, p.rope_scale);
+        float x = p.kf.v[col * 512u + hk * 256u + i];
+        p.kb.v[col * 512u + hk * 256u + i] = float16_t(norm_rope256(x, p.kn.v[i], p.eps));
+    } else {
+        uint hk = slot - 10u;
+        p.vb.v[col * 512u + hk * 256u + i] = float16_t(p.vf.v[col * 512u + hk * 256u + i]);
+    }
+}
