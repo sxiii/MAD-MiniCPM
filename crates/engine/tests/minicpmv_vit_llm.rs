@@ -96,9 +96,14 @@ fn canvas_prompt() {
         .map(|t| t.embd)
         .collect();
     let plan = slice_plan(&cfg47, Size { w: w_px, h: h_px });
+    // ratio ≤ 1: one tile, the overview resized up to the image budget (448²)
     assert!(
-        plan.slices.is_empty() && plan.overview == Size { w: w_px, h: h_px },
-        "this test keeps the image a single, unscaled tile"
+        plan.slices.is_empty()
+            && plan.overview == Size {
+                w: cfg47.image_size,
+                h: cfg47.image_size
+            },
+        "a small square image is one tile at the image budget"
     );
     let sep = Sep::load(&mm, cfg47.proj);
 
@@ -107,7 +112,14 @@ fn canvas_prompt() {
     let at = ids.len() + 1; // the first cell: VISION_START sits at pos_0 − 1
     let pos_0 = at as u32;
     let cv = assemble(&cfg47, &plan, &tiles, &sep, pos_0, content_id(w_px, h_px, &rgb));
-    assert_eq!(cv.n_tokens, 4 * 4 + 1, "224² → 4×4 cells + the </image> row");
+    let cells_side = cfg47.image_size / cfg47.align();
+    assert_eq!(
+        cv.n_tokens,
+        cells_side * cells_side + 1,
+        "one {}×{}-cell tile + the </image> row",
+        cells_side,
+        cells_side
+    );
     assert_eq!(cv.pos.len(), cv.n_tokens);
 
     let g = Gpu::new().unwrap();
@@ -186,22 +198,26 @@ fn canvas_prompt() {
         "the M-RoPE positions did not reach the decode (KL {kl_bad:.2e} vs {kl:.2e})"
     );
 
-    // 3. the GPU tower's rows for the same tile: same logits within the tower noise
-    let mut data = vec![0f32; w_px * h_px * 3];
-    for (o, v) in data.iter_mut().enumerate() {
-        let px = rgb[o] as f32;
-        *v = (px / 255.0 - cfg47.mean[o % 3]) / cfg47.std[o % 3];
+    // 3. the GPU tower's rows for the same tile: the server's tile pipeline — resize to the
+    // overview, normalise — and the same logits within the tower noise
+    let ov = plan.overview;
+    let resized = vision::prep::resize(&rgb, w_px, h_px, ov.w, ov.h);
+    let mut data = vec![0f32; resized.len()];
+    for (o, p) in data.chunks_exact_mut(3).zip(resized.chunks_exact(3)) {
+        for ch in 0..3 {
+            o[ch] = (p[ch] as f32 / 255.0 - cfg47.mean[ch]) / cfg47.std[ch];
+        }
     }
     let px = Pixels {
         grid: Grid {
-            nx: (w_px / cfg47.align()) as u32,
-            ny: (h_px / cfg47.align()) as u32,
+            nx: (ov.w / cfg47.align()) as u32,
+            ny: (ov.h / cfg47.align()) as u32,
         },
-        w: w_px,
-        h: h_px,
+        w: ov.w,
+        h: ov.h,
         data,
     };
-    let mut vt = engine::vit47::Vit47::new(&g, &mm, 1024).unwrap();
+    let mut vt = engine::vit47::Vit47::new(&g, &mm, 2048).unwrap();
     let gpu_rows = vt.encode(&g, &px).unwrap();
     let (lg2, gen_toks2) = run(&mut dec, &gpu_rows, true, 4);
     println!(
@@ -285,31 +301,36 @@ fn canvas_spec_bench() {
     let cfg47 = Config47::from_gguf(&mm).unwrap();
     let dmodel = gguf::Model::open(&dpath).unwrap();
 
-    // the canvas rows: the GPU tower on a 224² synthetic tile (one tile, no slices)
+    // the canvas rows: the GPU tower on the 224² synthetic tile, through the server's tile
+    // pipeline (resize to the plan's overview, then normalise)
     let (w_px, h_px) = (224usize, 224usize);
     let rgb = synthetic(w_px, h_px);
     let plan = slice_plan(&cfg47, Size { w: w_px, h: h_px });
+    assert!(plan.slices.is_empty(), "a small square image is one tile");
     let sep = Sep::load(&mm, cfg47.proj);
     let at = ids.len() + 1;
-    let mut data = vec![0f32; w_px * h_px * 3];
-    for (o, v) in data.iter_mut().enumerate() {
-        let px = rgb[o] as f32;
-        *v = (px / 255.0 - cfg47.mean[o % 3]) / cfg47.std[o % 3];
+    let ov = plan.overview;
+    let resized = vision::prep::resize(&rgb, w_px, h_px, ov.w, ov.h);
+    let mut data = vec![0f32; resized.len()];
+    for (o, p) in data.chunks_exact_mut(3).zip(resized.chunks_exact(3)) {
+        for ch in 0..3 {
+            o[ch] = (p[ch] as f32 / 255.0 - cfg47.mean[ch]) / cfg47.std[ch];
+        }
     }
     let px = Pixels {
         grid: Grid {
-            nx: (w_px / cfg47.align()) as u32,
-            ny: (h_px / cfg47.align()) as u32,
+            nx: (ov.w / cfg47.align()) as u32,
+            ny: (ov.h / cfg47.align()) as u32,
         },
-        w: w_px,
-        h: h_px,
+        w: ov.w,
+        h: ov.h,
         data,
     };
 
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &model, 1 << 30).unwrap();
     let (dft, _) = load(&g, &dmodel, 1 << 28).unwrap();
-    let mut vt = engine::vit47::Vit47::new(&g, &mm, 1024).unwrap();
+    let mut vt = engine::vit47::Vit47::new(&g, &mm, 2048).unwrap();
     let gpu_rows = vt.encode(&g, &px).unwrap();
     vt.destroy(&g);
     let cv = assemble(
@@ -320,7 +341,8 @@ fn canvas_spec_bench() {
         at as u32,
         content_id(w_px, h_px, &rgb),
     );
-    assert_eq!(cv.n_tokens, 4 * 4 + 1);
+    let cells_side = cfg47.image_size / cfg47.align();
+    assert_eq!(cv.n_tokens, cells_side * cells_side + 1);
 
     let prm = SampleParams::greedy();
     const N: u32 = 64;
