@@ -52,6 +52,7 @@ fn minicpm_greedy() {
         cfg.rms_eps,
         cfg.rope_freq_base as f32,
         false,
+        1,
     )
     .unwrap();
     dec.reset().unwrap();

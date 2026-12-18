@@ -125,7 +125,7 @@ fn canvas_prompt() {
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &model, 1 << 30).unwrap();
     let mut dec = MiniCpmDecoder::new(
-        &g, &dw, &model, CTX, cfg.rms_eps, cfg.rope_freq_base as f32, false,
+        &g, &dw, &model, CTX, cfg.rms_eps, cfg.rope_freq_base as f32, false, 1,
     )
     .unwrap();
     let prm = SampleParams::greedy();

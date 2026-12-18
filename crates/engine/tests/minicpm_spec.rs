@@ -52,7 +52,7 @@ fn minicpm_win_parity() {
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &model, 1 << 30).unwrap();
     let mut dec = MiniCpmDecoder::new(
-        &g, &dw, &model, 4096, cfg.rms_eps, cfg.rope_freq_base as f32, false,
+        &g, &dw, &model, 4096, cfg.rms_eps, cfg.rope_freq_base as f32, false, 1,
     )
     .unwrap();
 
@@ -154,7 +154,7 @@ fn minicpm_win_bisect() {
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &model, 1 << 30).unwrap();
     let mut dec = MiniCpmDecoder::new(
-        &g, &dw, &model, 4096, cfg.rms_eps, cfg.rope_freq_base as f32, false,
+        &g, &dw, &model, 4096, cfg.rms_eps, cfg.rope_freq_base as f32, false, 1,
     )
     .unwrap();
     let replay = |dec: &mut MiniCpmDecoder<'_, '_>| {
@@ -252,7 +252,7 @@ fn minicpm_spec_bench() {
     let (dw, _) = load(&g, &model, 1 << 30).unwrap();
     let (dft, _) = load(&g, &dmodel, 1 << 28).unwrap();
     let dec = MiniCpmDecoder::new(
-        &g, &dw, &model, 4096, cfg.rms_eps, cfg.rope_freq_base as f32, false,
+        &g, &dw, &model, 4096, cfg.rms_eps, cfg.rope_freq_base as f32, false, 1,
     )
     .unwrap();
     let drafter = DsparkDrafter::new(&g, &model, &dw, &dmodel, &dft, 4096, false).unwrap();

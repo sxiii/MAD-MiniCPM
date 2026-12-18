@@ -129,7 +129,7 @@ fn canvas_spec_bench() {
     // are destroyed before returning — the second run must fit the same card.
     let bench = |with_image: bool| -> (f64, f64, u64, u32) {
         let dec = MiniCpmDecoder::new(
-            &g, &dw, &model, CTX, cfg.rms_eps, cfg.rope_freq_base as f32, false,
+            &g, &dw, &model, CTX, cfg.rms_eps, cfg.rope_freq_base as f32, false, 1,
         )
         .unwrap();
         let drafter = DsparkDrafter::new(&g, &model, &dw, &dmodel, &dft, CTX, false).unwrap();

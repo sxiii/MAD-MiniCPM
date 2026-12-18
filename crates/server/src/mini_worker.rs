@@ -110,6 +110,7 @@ fn serve(
         cfg.rms_eps,
         cfg.rope_freq_base as f32,
         false,
+        1,
     )
     .map_err(crate::engine_worker::failure)?;
     // the drafter borrows its model and weights, so they outlive the driver

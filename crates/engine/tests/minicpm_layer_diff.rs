@@ -65,7 +65,7 @@ fn minicpm_layer_diff() {
     let g = Gpu::new().unwrap();
     let (dw, _) = load(&g, &model, 1 << 30).unwrap();
     let mut dec = MiniCpmDecoder::new(
-        &g, &dw, &model, 4096, cfg.rms_eps, cfg.rope_freq_base as f32, false,
+        &g, &dw, &model, 4096, cfg.rms_eps, cfg.rope_freq_base as f32, false, 1,
     )
     .unwrap();
     dec.reset().unwrap();

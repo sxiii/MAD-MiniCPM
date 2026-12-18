@@ -63,7 +63,32 @@ pub const WSTEP_PARAMS: u64 = STEP_EMB + WIN_COLS as u64 * 2048 * 4;
 pub const WSTEP_PARAMS_STRIDE: u64 = 512;
 pub const WSTEP_OUT: u64 = WSTEP_PARAMS + WIN_COLS as u64 * WSTEP_PARAMS_STRIDE;
 pub const WSTEP_OUT_STRIDE: u64 = 1024;
+#[cfg(test)]
 const STEP_BYTES: u64 = WSTEP_OUT + WIN_COLS as u64 * WSTEP_OUT_STRIDE;
+
+// ---- batched windows (phase 8, item 9): `seq_cap` sequence slots share one step buffer ----
+//
+// Slot `s` owns the header words and embedding rows at `s * WSTEP_SLOT`; the per-column sampler
+// params and outputs form ONE contiguous region after all slots, indexed by the global column — a
+// batch round's column `c` is slot `c` (one column per sequence), so a slot's data is where the
+// single-sequence window would have put it. With one slot every offset below equals the constant
+// above, byte for byte: the single-sequence layout is the batch layout at `seq_cap = 1`.
+
+/// One sequence slot's region: the header words (position, commit, tokens) and the dequantised
+/// embedding rows.
+pub const WSTEP_SLOT: u64 = WSTEP_PARAMS;
+/// The per-column sampler params of a `cap`-slot buffer (contiguous over the global columns).
+pub fn wstep_params(cap: u64) -> u64 {
+    cap * WSTEP_SLOT
+}
+/// The per-column sampler outputs of a `cap`-slot buffer.
+pub fn wstep_out(cap: u64) -> u64 {
+    wstep_params(cap) + WIN_COLS as u64 * WSTEP_PARAMS_STRIDE
+}
+/// The whole step buffer of a `cap`-slot decoder.
+fn step_bytes(cap: u64) -> u64 {
+    wstep_out(cap) + WIN_COLS as u64 * WSTEP_OUT_STRIDE
+}
 
 /// `y = rms_norm(x) · w` over one 2048-wide row per column.
 #[repr(C)]
@@ -235,6 +260,14 @@ struct AttnScratchBuf {
     part: u64,
 }
 
+/// One sequence of a batched window ([`MiniCpmDecoder::record_wbatch_into`]): its columns
+/// `c0..c0 + cols` of the shared scratch, on slot `slot`'s state, store, KV planes and step header.
+struct WSlot {
+    c0: u32,
+    cols: u32,
+    slot: usize,
+}
+
 /// A MiniCPM decode step: token id in, sampled token id out, one recorded command buffer.
 pub struct MiniCpmDecoder<'g, 'm> {
     gpu: &'g Gpu,
@@ -294,8 +327,19 @@ pub struct MiniCpmDecoder<'g, 'm> {
     /// Columns of the last window whose acceptance is still open ([`MiniCpmDecoder::accept`]).
     awaiting: u32,
     /// Per GDN layer: the last window's conv inputs / conv outputs / beta-alpha logits
-    /// ([`GdnStore`]), for the lazy commit.
+    /// ([`GdnStore`]), for the lazy commit. Strided by sequence: `stores[s * n_gdn + i]` is slot
+    /// `s`'s layer `i` (slot-major, so slot 0's states, stores and KV stay the contiguous single-
+    /// sequence blocks the prefix cache snapshots).
     stores: Vec<GdnStore>,
+    /// Sequence slots of a batched window ([`MiniCpmDecoder::wbatch`]); 1 = the single-sequence
+    /// decoder the prefix cache and the spec loop use.
+    seq_cap: u32,
+    /// Recorded batched windows, indexed by the slot count (1..=[`WIN_COLS`]; each slot runs one
+    /// column, so the total column count is the slot count).
+    cmd_wbatch: [Option<Commands<'g>>; WIN_COLS as usize],
+    /// Recorded per-slot commit-only passes of [`MiniCpmDecoder::flush_batch`], indexed by the
+    /// slot count (lazy).
+    cmd_bflush: [Option<Commands<'g>>; WIN_COLS as usize],
     /// [cols][2048] per-token buffers of the window
     wres: u64,
     wxn: u64,
@@ -317,11 +361,34 @@ pub struct MiniCpmDecoder<'g, 'm> {
     wsnap: u64,
 }
 
+/// One sequence of a batched round ([`MiniCpmDecoder::wbatch`]).
+pub struct WBatchStep<'a> {
+    /// The token to decode.
+    pub tok: u32,
+    /// Its position: the slot's KV cell, the RoPE and the conv window land there.
+    pub pos: u32,
+    /// Columns of this slot's stores to commit into its state before this round (0 for a slot
+    /// that did not run a round before — a fresh assignment; 1 in the steady loop). The count
+    /// is per slot so a shrinking batch or a reassigned slot cannot commit a predecessor's
+    /// leftovers.
+    pub commit: u32,
+    /// The column's sampling parameters (penalties are per sequence, host-side).
+    pub prm: &'a SampleParams,
+}
+
+
 impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
     /// Allocates state / KV / scratch for `ctx` cells (≤ [`MAX_CTX`]) and records the step.
+    /// `seq_cap` (1..=[`WIN_COLS`]) is the number of sequence slots a batched window
+    /// ([`MiniCpmDecoder::wbatch`]) may run at once — the GDN states, commit stores, KV cells and
+    /// step-buffer slots are strided by it; `1` is the single-sequence decoder.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(gpu: &'g Gpu, w: &DeviceWeights, model: &'m gguf::Model, ctx: u32, eps: f32, rope_base: f32, timed: bool) -> Result<MiniCpmDecoder<'g, 'm>> {
+    pub fn new(gpu: &'g Gpu, w: &DeviceWeights, model: &'m gguf::Model, ctx: u32, eps: f32, rope_base: f32, timed: bool, seq_cap: u32) -> Result<MiniCpmDecoder<'g, 'm>> {
         assert!(ctx >= 1 && ctx <= MAX_CTX, "ctx {ctx} beyond the dense cap {MAX_CTX}");
+        assert!(
+            (1..=WIN_COLS).contains(&seq_cap),
+            "seq_cap {seq_cap} beyond the {WIN_COLS}-slot window"
+        );
         let nch = ctx.div_ceil(CHUNK);
         let embd = model.tensor("token_embd.weight").expect("token_embd.weight").clone();
         assert_eq!(embd.dims, vec![2048, N_VOCAB as u64]);
@@ -352,8 +419,9 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         // memory plan
         let n_gdn = (N_LAYER as u64) / 4 * 3; // 30
         let n_attn = (N_LAYER as u64) / 4; // 10
-        let states_b = n_gdn * GdnState::BYTES;
-        let kv_b = n_attn * ctx as u64 * 2 * 2 * 256 * 2; // f16 [cell][2][256] per plane
+        let cap = seq_cap as u64;
+        let states_b = cap * n_gdn * GdnState::BYTES;
+        let kv_b = cap * n_attn * ctx as u64 * 2 * 2 * 256 * 2; // f16 [cell][2][256] per plane
         let part_b = 16 * nch as u64 * 258 * 4;
         let scratch_b = GdnScratch::BYTES.iter().sum::<u64>()
             + MoeScratch::BYTES.iter().sum::<u64>()
@@ -473,8 +541,8 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         let wtaps = wcol(5 * 2048 * 4)?;
         let wlogits = wcol(N_VOCAB as u64 * 4)?;
         let wcand = wcol(cand_bytes(N_VOCAB))?;
-        let mut stores = Vec::with_capacity(n_gdn as usize);
-        for _ in 0..n_gdn {
+        let mut stores = Vec::with_capacity((cap * n_gdn) as usize);
+        for _ in 0..cap * n_gdn {
             let st = GdnStore {
                 raw: a(GdnStore::BYTES[0])?,
                 qkv: a(GdnStore::BYTES[1])?,
@@ -488,15 +556,16 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         // garbage (the spec bench hit exactly that: the first sample came back u32::MAX).
         {
             let (states, kv, buf) = (states, kv, &arena.buffer);
+            let cap = seq_cap as u64;
             let n_gdn = (N_LAYER as u64) / 4 * 3;
             let kv_b = (N_LAYER as u64) / 4 * ctx as u64 * 2 * 2 * 256 * 2;
             gpu.once(|r| {
-                r.fill(buf, states - buf.addr, n_gdn * GdnState::BYTES, 0);
-                r.fill(buf, kv - buf.addr, kv_b, 0);
+                r.fill(buf, states - buf.addr, cap * n_gdn * GdnState::BYTES, 0);
+                r.fill(buf, kv - buf.addr, cap * kv_b, 0);
             })?;
         }
 
-        let step = gpu.buffer(Heap::Bar, STEP_BYTES)?;
+        let step = gpu.buffer(Heap::Bar, step_bytes(seq_cap as u64))?;
         let rope_scale = (rope_base as f64).powf(-2.0 / 64.0) as f32;
 
         // M-RoPE table (phase 6): one (t, y, x, –) per cell, host-visible. Text identity first — the
@@ -554,6 +623,9 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             commit: 0,
             awaiting: 0,
             stores,
+            seq_cap,
+            cmd_wbatch: Default::default(),
+            cmd_bflush: Default::default(),
             wres,
             wxn,
             wpn,
@@ -579,10 +651,11 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
     pub fn reset(&mut self) -> Result<()> {
         let n_gdn = (N_LAYER as u64) / 4 * 3;
         let kv_b = (N_LAYER as u64) / 4 * self.ctx as u64 * 2 * 2 * 256 * 2;
+        let cap = self.seq_cap as u64;
         let (states, kv, buf) = (self.states, self.kv, &self.arena.buffer);
         self.gpu.once(|r| {
-            r.fill(buf, states - buf.addr, n_gdn * GdnState::BYTES, 0);
-            r.fill(buf, kv - buf.addr, kv_b, 0);
+            r.fill(buf, states - buf.addr, cap * n_gdn * GdnState::BYTES, 0);
+            r.fill(buf, kv - buf.addr, cap * kv_b, 0);
         })?;
         // SAFETY: the GPU is idle between the decoder's calls
         Self::fill_identity(&mut self.mpos, self.ctx);
@@ -925,6 +998,33 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
     /// `step` word 2 columns of the *previous* window commit first, this window's inputs go to the
     /// per-layer stores). Column c is bit-identical to a plain step.
     fn record_window_into(&self, r: &mut Recorder<'g>, cols: u32) -> Result<()> {
+        self.record_wbatch_into(r, &[WSlot { c0: 0, cols, slot: 0 }])
+    }
+
+    /// The batched window (item 9): `slots` sequences, each its columns `c0..c0 + cols` on its own
+    /// slot's GDN state, commit store, KV planes and step header. The dense projections, the rms /
+    /// axpy / MoE passes and the head read the weights once for ALL the slots' columns; the conv /
+    /// delta / norm and the attention prep / score / combine kernels run per slot on its column
+    /// range — the [`gdn::GdnKernels::record_window_seqs`] pattern, and every kernel is unchanged:
+    /// they read their position, commit count and column index relative to the arguments they are
+    /// handed, so a per-slot dispatch with the slot's pointers is the single-sequence recording.
+    /// One slot records exactly [`MiniCpmDecoder::record_window_into`]'s dispatches.
+    fn record_wbatch_into(&self, r: &mut Recorder<'g>, slots: &[WSlot]) -> Result<()> {
+        let cols: u32 = slots.iter().map(|s| s.cols).sum();
+        assert!((1..=WIN_COLS).contains(&cols), "batch window of {cols} columns");
+        assert!(
+            slots.iter().all(|s| (s.slot as u32) < self.seq_cap),
+            "slot beyond the seq_cap"
+        );
+        let n_gdn = (N_LAYER as usize) / 4 * 3;
+        let step_of = |slot: usize| self.step.addr + slot as u64 * WSTEP_SLOT;
+        let state_of = |s: &WSlot, i: usize| {
+            self.states + (s.slot as u64 * n_gdn as u64 + i as u64) * GdnState::BYTES
+        };
+        let kv_of = |s: &WSlot, a: usize| {
+            self.kv
+                + (s.slot as u64 * Self::n_attn() as u64 + a as u64) * self.ctx as u64 * Self::KV_CELL
+        };
         let step = self.step.addr;
         let (wres, wxn, wpn, whn, wmix, wffn) = (self.wres, self.wxn, self.wpn, self.whn, self.wmix, self.wffn);
         // parity bisection: the window's per-layer, per-column intermediates go to `wsnap` when enabled
@@ -949,26 +1049,186 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             r.barrier();
         };
         // seed the residual stream with the columns' embedding rows (host-dequantised)
-        r.copy(&self.step, STEP_EMB, &self.arena.buffer, wres - self.base(), cols as u64 * 2048 * 4);
+        for s in slots {
+            r.copy(
+                &self.step,
+                s.slot as u64 * WSTEP_SLOT + STEP_EMB,
+                &self.arena.buffer,
+                wres + s.c0 as u64 * 2048 * 4 - self.base(),
+                s.cols as u64 * 2048 * 4,
+            );
+        }
         r.barrier();
         let mut x = wres;
         let mut gdn_i = 0usize;
         let mut attn_i = 0usize;
+        let mv = &self.mv;
         for (il, l) in self.layers.iter().enumerate() {
             rms(r, x, l.attn_norm, wxn, self.eps);
             wsnap(r, wxn, il, 0);
             match &l.mixer {
                 Mixer::Gdn(g) => {
-                    let state = self.states + gdn_i as u64 * GdnState::BYTES;
-                    let store = self.stores[gdn_i];
+                    // the four projections read the weights once for all the slots' columns; the
+                    // conv / delta / norm kernels run per slot on its columns with its state, its
+                    // commit store and its step header (the record_window_seqs pattern)
+                    let ws = &self.wgdn;
+                    let bt = |y_col: u32| Batch::cols(cols, 2048, y_col);
+                    mv.record_batch(r, g.qkv_ty, g.qkv, 2048, 8192, wxn, ws.qkvz, &bt(12288));
+                    mv.record_batch(r, g.z_ty, g.z, 2048, 4096, wxn, ws.qkvz + 8192 * 4, &bt(12288));
+                    mv.record_batch(r, g.beta_ty, g.beta, 2048, 32, wxn, ws.ba, &bt(64));
+                    mv.record_batch(r, g.alpha_ty, g.alpha, 2048, 32, wxn, ws.ba + 32 * 4, &bt(64));
+                    r.barrier();
+                    for s in slots {
+                        let c0 = s.c0 as u64;
+                        r.dispatch(
+                            &self.gdn.conv_win,
+                            [64, 1, 1],
+                            &ConvWinArgs {
+                                step: step_of(s.slot),
+                                qkv: ws.qkvz + c0 * 12288 * 4,
+                                w: g.conv,
+                                win: GdnState::win(state_of(s, gdn_i)),
+                                out: ws.qkv + c0 * 8192 * 4,
+                                store: self.stores[s.slot * n_gdn + gdn_i].raw,
+                                eps: self.eps,
+                                cols: s.cols,
+                                stride: 12288,
+                                pad: 0,
+                            },
+                        );
+                    }
+                    r.barrier();
+                    for s in slots {
+                        let c0 = s.c0 as u64;
+                        let st = self.stores[s.slot * n_gdn + gdn_i];
+                        r.dispatch(
+                            &self.gdn.delta_win,
+                            [4, 32, 1],
+                            &DeltaWinArgs {
+                                s: state_of(s, gdn_i),
+                                step: step_of(s.slot),
+                                qkv: ws.qkv + c0 * 8192 * 4,
+                                ba: ws.ba + c0 * 64 * 4,
+                                st_qkv: st.qkv,
+                                st_ba: st.ba,
+                                dt_bias: g.dt_bias,
+                                a: g.a,
+                                o: ws.o + c0 * 4096 * 4,
+                                cols: s.cols,
+                                pad: 0,
+                            },
+                        );
+                    }
+                    r.barrier();
+                    for s in slots {
+                        let c0 = s.c0 as u64;
+                        let st = self.stores[s.slot * n_gdn + gdn_i];
+                        r.dispatch(
+                            &self.gdn.norm,
+                            [32, s.cols, 1],
+                            &NormArgs {
+                                o: ws.o + c0 * 4096 * 4,
+                                z: ws.qkvz + 8192 * 4 + c0 * 12288 * 4,
+                                gamma: g.norm,
+                                y: ws.y + c0 * 4096 * 4,
+                                eps: self.eps,
+                                zs: 12288,
+                                gate: 1, // silu (qwen35moe)
+                                pad2: 0,
+                                qkv: ws.qkv + c0 * 8192 * 4,
+                                ba: ws.ba + c0 * 64 * 4,
+                                st_qkv: st.qkv,
+                                st_ba: st.ba,
+                            },
+                        );
+                    }
+                    r.barrier();
+                    mv.record_batch(r, g.out_ty, g.out, 4096, 2048, ws.y, wmix, &Batch::cols(cols, 4096, 2048));
                     gdn_i += 1;
-                    self.record_gdn_win(r, g, &self.wgdn, state, &store, step, wxn, wmix, cols)?;
                     r.barrier();
                 }
                 Mixer::Attn(a) => {
-                    let kc = self.kv + attn_i as u64 * self.ctx as u64 * 2 * 2 * 256 * 2;
+                    // the q / k / v / out projections read the weights once for all the slots'
+                    // columns; prep / score / combine run per slot with the slot's step header
+                    // (position), its KV planes and its scratch column range
+                    let w = &self.wattn;
+                    let bt = |rows: u32| Batch::cols(cols, 2048, rows);
+                    mv.record_batch(r, a.q_ty, a.q, 2048, 8192, wxn, w.qf, &bt(8192));
+                    mv.record_batch(r, a.k_ty, a.k, 2048, 512, wxn, w.kf, &bt(512));
+                    mv.record_batch(r, a.v_ty, a.v, 2048, 512, wxn, w.vf, &bt(512));
+                    r.barrier();
+                    for s in slots {
+                        let (c0, kc) = (s.c0 as u64, kv_of(s, attn_i));
+                        r.dispatch(
+                            &self.prep,
+                            [18, s.cols, 1],
+                            &PrepArgs {
+                                step: step_of(s.slot),
+                                qf: w.qf + c0 * 8192 * 4,
+                                kf: w.kf + c0 * 512 * 4,
+                                vf: w.vf + c0 * 512 * 4,
+                                ikf: 0,
+                                iqf: 0,
+                                qn: a.q_norm,
+                                kn: a.k_norm,
+                                iqn: 0,
+                                ikn: 0,
+                                q: w.q + c0 * 4096 * 4,
+                                iq: 0,
+                                kc,
+                                vc: kc + self.ctx as u64 * 2 * 256 * 2,
+                                ring: 0,
+                                pooled: 0,
+                                eps: self.eps,
+                                rope_scale: self.rope_scale,
+                                mpos: self.mpos.addr,
+                            },
+                        );
+                    }
+                    r.barrier();
+                    for s in slots {
+                        let (c0, kc) = (s.c0 as u64, kv_of(s, attn_i));
+                        r.dispatch(
+                            &self.dense,
+                            [self.nch, 2 * s.cols, 1],
+                            &SparseArgs {
+                                step: step_of(s.slot),
+                                sel: 0,
+                                nsel: 0,
+                                q: w.q + c0 * 4096 * 4,
+                                kc,
+                                vc: kc + self.ctx as u64 * 2 * 256 * 2,
+                                part: w.part + c0 * 16 * self.nch as u64 * 258 * 4,
+                                scale: 1.0 / 16.0,
+                                chunk: CHUNK,
+                                sel_stride: 0,
+                                ring_end: 0,
+                                kh: 0,
+                                vh: 0,
+                                smap: 0,
+                                sk: 0,
+                                sv: 0,
+                            },
+                        );
+                    }
+                    r.barrier();
+                    for s in slots {
+                        let c0 = s.c0 as u64;
+                        r.dispatch(
+                            &self.combine,
+                            [16, s.cols, 1],
+                            &CombineArgs {
+                                part: w.part + c0 * 16 * self.nch as u64 * 258 * 4,
+                                qf: w.qf + c0 * 8192 * 4,
+                                o: w.o + c0 * 4096 * 4,
+                                nch: self.nch,
+                                pad: 0,
+                            },
+                        );
+                    }
+                    r.barrier();
+                    mv.record_batch(r, a.out_ty, a.out, 4096, 2048, w.o, wmix, &Batch::cols(cols, 4096, 2048));
                     attn_i += 1;
-                    self.record_attn_win(r, a, &self.wattn, kc, step, wxn, wmix, cols)?;
                     r.barrier();
                 }
             }
@@ -1013,187 +1273,12 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
             self.wlogits,
             N_VOCAB,
             self.wcand,
-            step + WSTEP_PARAMS,
+            step + wstep_params(self.seq_cap as u64),
             WSTEP_PARAMS_STRIDE,
-            step + WSTEP_OUT,
+            step + wstep_out(self.seq_cap as u64),
             WSTEP_OUT_STRIDE,
             cols,
         );
-        Ok(())
-    }
-
-    /// One GDN layer for the window (the multi-column form of [`MiniCpmDecoder::record_gdn`]):
-    /// the four projections write the fused per-column layouts (`qkvz` = q|k|v|z at 12288,
-    /// `ba` = beta|alpha at 64), then the window conv / delta / silu-gated-norm kernels — the
-    /// accepted prefix of the previous window commits first (`step` word 2), this window's columns
-    /// run on the state in registers and leave their inputs in `store` (the norm kernel copies the
-    /// delta inputs there for the next commit).
-    #[allow(clippy::too_many_arguments)]
-    fn record_gdn_win(
-        &self,
-        r: &mut Recorder<'g>,
-        w: &MiniGdnW,
-        s: &GdnScratch,
-        state: u64,
-        store: &GdnStore,
-        step: u64,
-        x: u64,
-        out: u64,
-        cols: u32,
-    ) -> Result<()> {
-        assert_eq!(state % 16, 0);
-        let mv = &self.mv;
-        // the fused layouts the window kernels read: qkvz [cols][12288] = q|k|v|z, ba [cols][64] =
-        // beta|alpha — the column stride is the fused width, not each projection's own (qwen4exp's
-        // GdnKernels::record_window_seqs does the same with one fused matvec per group).
-        let bt = |y_col: u32| Batch::cols(cols, 2048, y_col);
-        mv.record_batch(r, w.qkv_ty, w.qkv, 2048, 8192, x, s.qkvz, &bt(12288));
-        mv.record_batch(r, w.z_ty, w.z, 2048, 4096, x, s.qkvz + 8192 * 4, &bt(12288));
-        mv.record_batch(r, w.beta_ty, w.beta, 2048, 32, x, s.ba, &bt(64));
-        mv.record_batch(r, w.alpha_ty, w.alpha, 2048, 32, x, s.ba + 32 * 4, &bt(64));
-        r.barrier();
-        r.dispatch(
-            &self.gdn.conv_win,
-            [64, 1, 1],
-            &ConvWinArgs {
-                step,
-                qkv: s.qkvz,
-                w: w.conv,
-                win: GdnState::win(state),
-                out: s.qkv,
-                store: store.raw,
-                eps: self.eps,
-                cols,
-                stride: 12288,
-                pad: 0,
-            },
-        );
-        r.barrier();
-        r.dispatch(
-            &self.gdn.delta_win,
-            [4, 32, 1],
-            &DeltaWinArgs {
-                s: state,
-                step,
-                qkv: s.qkv,
-                ba: s.ba,
-                st_qkv: store.qkv,
-                st_ba: store.ba,
-                dt_bias: w.dt_bias,
-                a: w.a,
-                o: s.o,
-                cols,
-                pad: 0,
-            },
-        );
-        r.barrier();
-        r.dispatch(
-            &self.gdn.norm,
-            [32, cols, 1],
-            &NormArgs {
-                o: s.o,
-                z: s.qkvz + 8192 * 4,
-                gamma: w.norm,
-                y: s.y,
-                eps: self.eps,
-                zs: 12288,
-                gate: 1, // silu (qwen35moe)
-                pad2: 0,
-                qkv: s.qkv,
-                ba: s.ba,
-                st_qkv: store.qkv,
-                st_ba: store.ba,
-            },
-        );
-        r.barrier();
-        mv.record_batch(r, w.out_ty, w.out, 4096, 2048, s.y, out, &Batch::cols(cols, 4096, 2048));
-        Ok(())
-    }
-
-    /// One attention layer for the window (the multi-column form of [`MiniCpmDecoder::record_attn`]):
-    /// every column appends its K/V cell at `pos0 + c` first; the dense attention of column c reads
-    /// the contiguous cells 0..=pos0+c, so each column is bit-identical to a plain step. Rejected
-    /// columns' cells are rewritten before anything reads them.
-    #[allow(clippy::too_many_arguments)]
-    fn record_attn_win(
-        &self,
-        r: &mut Recorder<'g>,
-        w: &MiniAttnW,
-        s: &AttnScratchBuf,
-        kc: u64,
-        step: u64,
-        x: u64,
-        out: u64,
-        cols: u32,
-    ) -> Result<()> {
-        let mv = &self.mv;
-        let bt = |rows: u32| Batch::cols(cols, 2048, rows);
-        mv.record_batch(r, w.q_ty, w.q, 2048, 8192, x, s.qf, &bt(8192));
-        mv.record_batch(r, w.k_ty, w.k, 2048, 512, x, s.kf, &bt(512));
-        mv.record_batch(r, w.v_ty, w.v, 2048, 512, x, s.vf, &bt(512));
-        r.barrier();
-        r.dispatch(
-            &self.prep,
-            [18, cols, 1],
-            &PrepArgs {
-                step,
-                qf: s.qf,
-                kf: s.kf,
-                vf: s.vf,
-                ikf: 0,
-                iqf: 0,
-                qn: w.q_norm,
-                kn: w.k_norm,
-                iqn: 0,
-                ikn: 0,
-                q: s.q,
-                iq: 0,
-                kc,
-                vc: kc + self.ctx as u64 * 2 * 256 * 2,
-                ring: 0,
-                pooled: 0,
-                eps: self.eps,
-                rope_scale: self.rope_scale,
-                mpos: self.mpos.addr,
-            },
-        );
-        r.barrier();
-        r.dispatch(
-            &self.dense,
-            [self.nch, 2 * cols, 1],
-            &SparseArgs {
-                step,
-                sel: 0,
-                nsel: 0,
-                q: s.q,
-                kc,
-                vc: kc + self.ctx as u64 * 2 * 256 * 2,
-                part: s.part,
-                scale: 1.0 / 16.0,
-                chunk: CHUNK,
-                sel_stride: 0,
-                ring_end: 0,
-                kh: 0,
-                vh: 0,
-                smap: 0,
-                sk: 0,
-                sv: 0,
-            },
-        );
-        r.barrier();
-        r.dispatch(
-            &self.combine,
-            [16, cols, 1],
-            &CombineArgs {
-                part: s.part,
-                qf: s.qf,
-                o: s.o,
-                nch: self.nch,
-                pad: 0,
-            },
-        );
-        r.barrier();
-        mv.record_batch(r, w.out_ty, w.out, 4096, 2048, s.o, out, &Batch::cols(cols, 4096, 2048));
         Ok(())
     }
 
@@ -1316,6 +1401,159 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         self.gpu.run(self.cmd_flush.as_ref().unwrap())?;
         self.commit = 0;
         Ok(())
+    }
+
+    // ---- batched windows (phase 8, item 9): several sequences in one forward ----
+
+    /// The GDN state bytes of one sequence slot (the strided arena holds `seq_cap` of these).
+    pub fn gdn_slot_bytes() -> u64 {
+        N_LAYER as u64 / 4 * 3 * GdnState::BYTES
+    }
+
+    /// The KV bytes of one sequence slot.
+    pub fn kv_slot_bytes(&self) -> u64 {
+        Self::n_attn() as u64 * self.ctx as u64 * Self::KV_CELL
+    }
+
+    /// One batched round: each of the 1..=[`seq_cap`] sequences decodes its token at its position
+    /// in ONE forward — the slot's single column — and samples with its own parameters. The dense
+    /// projections, the MoE and the head read the weights once for the whole round, which is the
+    /// batching win (research/01 §18); every slot's column is bit-identical to what its own
+    /// single-sequence step would produce (the kernels are column-relative, item 9a).
+    ///
+    /// The lazy-commit contract is [`MiniCpmDecoder::window`]'s: a round's columns leave their
+    /// inputs in the slot's stores and the next round commits them (`WBatchStep::commit`). The
+    /// single-sequence path must be idle at a committed boundary ([`MiniCpmDecoder::flush`] first
+    /// if a spec window is open) — the two share the window scratch and slot 0's stores.
+    pub fn wbatch(&mut self, seqs: &[WBatchStep<'_>]) -> Result<Vec<SampleOut>> {
+        let k = seqs.len();
+        assert!(
+            (1..=self.seq_cap as usize).contains(&k),
+            "batch of {k} of {} slots",
+            self.seq_cap
+        );
+        assert!(
+            self.commit == 0 && self.awaiting == 0,
+            "the single-sequence window path is idle first"
+        );
+        for s in seqs {
+            assert!((s.pos as usize) < (self.ctx as usize), "position beyond the context");
+            assert!(s.commit <= WIN_COLS, "commit {} beyond the window", s.commit);
+        }
+        if self.cmd_wbatch[k - 1].is_none() {
+            let slots: Vec<WSlot> = (0..k)
+                .map(|i| WSlot { c0: i as u32, cols: 1, slot: i })
+                .collect();
+            let mut r = self.gpu.record(self.timed)?;
+            self.record_wbatch_into(&mut r, &slots)?;
+            self.cmd_wbatch[k - 1] = Some(r.finish()?);
+        }
+        // host side: per slot the position, the commit count and the token, the embedding rows and
+        // the column's sampling params (the columns are the slots, back to back)
+        let mut emb = Vec::with_capacity(k * 2048);
+        for s in seqs {
+            emb.extend(quant::dequantize_rows(&self.model, &self.embd, s.tok as u64, 1));
+        }
+        let cap = self.seq_cap as u64;
+        // SAFETY: the GPU is idle between runs.
+        let b = unsafe { self.step.bytes_mut() };
+        for (i, s) in seqs.iter().enumerate() {
+            let o = (i as u64 * WSTEP_SLOT) as usize;
+            b[o..o + 4].copy_from_slice(&s.pos.to_le_bytes());
+            let c = o + WSTEP_COMMIT as usize;
+            b[c..c + 4].copy_from_slice(&s.commit.to_le_bytes());
+            let t = o + WSTEP_TOK as usize;
+            b[t..t + 4].copy_from_slice(&s.tok.to_le_bytes());
+            let e = o + STEP_EMB as usize;
+            for (j, v) in emb[i * 2048..(i + 1) * 2048].iter().enumerate() {
+                b[e + 4 * j..e + 4 * j + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let p = (wstep_params(cap) + i as u64 * WSTEP_PARAMS_STRIDE) as usize;
+            b[p..p + s.prm.as_bytes().len()].copy_from_slice(s.prm.as_bytes());
+        }
+        self.gpu.run(self.cmd_wbatch[k - 1].as_ref().unwrap())?;
+        let outs = (0..k)
+            .map(|i| {
+                let o = (wstep_out(cap) + i as u64 * WSTEP_OUT_STRIDE) as usize;
+                SampleOut::from_bytes(&b[o..o + SampleOut::BYTES as usize])
+            })
+            .collect();
+        Ok(outs)
+    }
+
+    /// Commits `n` columns of every one of the first `k` slots into their states now (a committed
+    /// boundary for the batch), instead of leaving it to the next round. The single-sequence
+    /// [`MiniCpmDecoder::flush`] is the same operation for slot 0.
+    pub fn flush_batch(&mut self, k: usize, n: u32) -> Result<()> {
+        assert!((1..=self.seq_cap as usize).contains(&k), "flush of {k} slots");
+        assert!(n <= WIN_COLS, "commit {n} beyond the window");
+        if n == 0 {
+            return Ok(());
+        }
+        if self.cmd_bflush[k - 1].is_none() {
+            let n_gdn = (N_LAYER as usize) / 4 * 3;
+            let mut r = self.gpu.record(self.timed)?;
+            let mut gdn_i = 0;
+            for l in self.layers.iter() {
+                if let Mixer::Gdn(g) = &l.mixer {
+                    for slot in 0..k {
+                        let state = self.states + (slot as u64 * n_gdn as u64 + gdn_i as u64) * GdnState::BYTES;
+                        let st = self.stores[slot * n_gdn + gdn_i];
+                        // cols = 0: the commit only — the kernels read the stores and the slot's
+                        // step word 2
+                        r.dispatch(
+                            &self.gdn.conv_win,
+                            [64, 1, 1],
+                            &ConvWinArgs {
+                                step: self.step.addr + slot as u64 * WSTEP_SLOT,
+                                qkv: self.wgdn.qkvz,
+                                w: g.conv,
+                                win: GdnState::win(state),
+                                out: self.wgdn.qkv,
+                                store: st.raw,
+                                eps: self.eps,
+                                cols: 0,
+                                stride: 12288,
+                                pad: 0,
+                            },
+                        );
+                        r.dispatch(
+                            &self.gdn.delta_win,
+                            [4, 32, 1],
+                            &DeltaWinArgs {
+                                s: state,
+                                step: self.step.addr + slot as u64 * WSTEP_SLOT,
+                                qkv: self.wgdn.qkv,
+                                ba: self.wgdn.ba,
+                                st_qkv: st.qkv,
+                                st_ba: st.ba,
+                                dt_bias: g.dt_bias,
+                                a: g.a,
+                                o: self.wgdn.o,
+                                cols: 0,
+                                pad: 0,
+                            },
+                        );
+                    }
+                    gdn_i += 1;
+                }
+            }
+            r.barrier();
+            self.cmd_bflush[k - 1] = Some(r.finish()?);
+        }
+        // SAFETY: the GPU is idle between runs.
+        let b = unsafe { self.step.bytes_mut() };
+        for slot in 0..k {
+            let o = (slot as u64 * WSTEP_SLOT + WSTEP_COMMIT) as usize;
+            b[o..o + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        self.gpu.run(self.cmd_bflush[k - 1].as_ref().unwrap())?;
+        Ok(())
+    }
+
+    /// The number of sequence slots ([`MiniCpmDecoder::new`]'s `seq_cap`).
+    pub fn seq_cap(&self) -> u32 {
+        self.seq_cap
     }
 
     // ---- prefix cache (phase 8, item 8): snapshot and restore of the committed state ----
@@ -1489,4 +1727,69 @@ fn f32w(w: &DeviceWeights, il: usize, name: &str) -> u64 {
     assert_eq!(t.dims, vec![2048]);
     assert_eq!(t.ty, GgmlType::F32);
     t.addr
+}
+#[cfg(test)]
+mod batch_layout_tests {
+    //! The batched-window layout arithmetic (item 9a): the slot strides and the step-buffer
+    //! offsets. The single-slot values must equal the pre-batching constants byte for byte — the
+    //! single-sequence recording is the batch recording at `seq_cap = 1`, and the on-card paths
+    //! that predate item 9 (spec, prefix cache) run untouched on slot 0.
+
+    use super::*;
+
+    #[test]
+    fn one_slot_is_the_old_layout() {
+        assert_eq!(wstep_params(1), WSTEP_PARAMS);
+        assert_eq!(wstep_out(1), WSTEP_OUT);
+        assert_eq!(step_bytes(1), STEP_BYTES);
+        // the slot region ends exactly where the params region begins
+        assert_eq!(WSTEP_SLOT, STEP_EMB + WIN_COLS as u64 * 2048 * 4);
+    }
+
+    #[test]
+    fn slots_are_back_to_back_and_params_follow_all_slots() {
+        for cap in 1..=WIN_COLS as u64 {
+            let params = wstep_params(cap);
+            let out = wstep_out(cap);
+            let bytes = step_bytes(cap);
+            assert_eq!(params, cap * WSTEP_SLOT);
+            assert_eq!(out - params, WIN_COLS as u64 * WSTEP_PARAMS_STRIDE);
+            assert_eq!(bytes - out, WIN_COLS as u64 * WSTEP_OUT_STRIDE);
+            // every column of the region fits
+            assert!(params + WIN_COLS as u64 * WSTEP_PARAMS_STRIDE <= bytes);
+        }
+    }
+
+    #[test]
+    fn state_and_kv_slots_are_slot_major() {
+        // slot s of GDN layer i starts at s * (n_gdn * BYTES) + i * BYTES, so slot 0 is the
+        // contiguous single-sequence block the prefix cache snapshots, and a slot's whole state
+        // is one contiguous span (a per-sequence snapshot would be one copy)
+        let n_gdn = (N_LAYER as usize) / 4 * 3;
+        let slot_b = (n_gdn as u64) * GdnState::BYTES;
+        let state_of = |slot: usize, i: usize| (slot as u64 * slot_b + i as u64 * GdnState::BYTES);
+        assert_eq!(state_of(0, 0), 0);
+        assert_eq!(state_of(1, 0), slot_b);
+        assert_eq!(state_of(0, n_gdn - 1) + GdnState::BYTES, slot_b);
+        assert_eq!(state_of(WIN_COLS as usize - 1, n_gdn - 1) + GdnState::BYTES,
+            WIN_COLS as u64 * slot_b);
+        // the KV planes of slot s: the same stride over the attention layers, cell stride KV_CELL
+        let n_attn = N_LAYER / 4;
+        let kv_slot_b = n_attn as u64 * 4096 * MiniCpmDecoder::KV_CELL;
+        let kv_of = |slot: usize, a: usize, ctx: u64| {
+            (slot as u64 * kv_slot_b + a as u64 * ctx * MiniCpmDecoder::KV_CELL)
+        };
+        assert_eq!(kv_of(1, 0, 4096), kv_slot_b);
+        assert_eq!(kv_of(0, 1, 4096), 4096 * MiniCpmDecoder::KV_CELL);
+    }
+
+    #[test]
+    fn batch_columns_are_the_slots() {
+        // wbatch maps slot i to column i: the WSlot list of a k-slot round
+        let slots: Vec<WSlot> = (0..4usize).map(|i| WSlot { c0: i as u32, cols: 1, slot: i }).collect();
+        let total: u32 = slots.iter().map(|s| s.cols).sum();
+        assert_eq!(total, 4);
+        assert!(slots.windows(2).all(|w| w[0].c0 + w[0].cols == w[1].c0));
+        assert!(slots.iter().all(|s| s.cols == 1));
+    }
 }
