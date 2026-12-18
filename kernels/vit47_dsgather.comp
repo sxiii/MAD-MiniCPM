@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// MiniCPM-V 4.7 tower: the 2 × 2 downsample gather. For each output cell i the four neighbourhood
+// patches idx[c·nds + i] (c = corner 0..3, tables from the host: minicpmv::ds_idx) become one
+// concatenated row cat[4i + c] (the 4608-wide LN input) and, when mean_on, their mean
+// mean[i] = (x0 + x1 + x2 + x3) / 4 (the merger's mean-residual; the final merger passes 0).
+// Thread = one (cell, column).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf x;        // f32 [n][1152]
+    U32Buf idx;      // u32[4·nds], corner-major
+    F32Buf cat;      // f32 [4·nds][1152] out
+    F32Buf mean;     // f32 [nds][1152] out (mean_on)
+    uint nds;
+    uint mean_on;
+    uint pad0;
+    uint pad1;
+} p;
+const uint W = 1152u;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint i = idx / W, j = idx % W;
+    if (i >= p.nds) return;
+    float s = 0.0;
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        float v = p.x.v[p.idx.v[c * p.nds + i] * W + j];
+        p.cat.v[(4u * i + c) * W + j] = v;
+        s += v;
+    }
+    if (p.mean_on != 0u) p.mean.v[i * W + j] = s * 0.25;
+}

@@ -1,0 +1,44 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// MiniCPM-V 4.7 tower: the patch-14 image patches as activations of the patch-embedding GEMM.
+//   Pixels f32 [y][x][3] (normalised) -> f16 tiles as pack16 writes them, K = 592 = 37 groups of 16 in
+//   the reference's im2col order [ch][ky][kx]: element k = (ch·14 + ky)·14 + kx; the last group holds
+//   the 12 remaining pixels (k < 588) and four zeros (588..591), matching the zero-padded weight
+//   columns. Patches in ROW-MAJOR order (t = py·pw + px). Thread = one (patch, group), in destination
+//   order. Patches in [n, n_pad) are zero.
+#include "common.glsl"
+#include "f16split.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    F32Buf px;
+    D128 dst;
+    uint n;
+    uint n_pad;   // multiple of 64
+    uint pw;      // patches per row
+    uint w;       // pixels per row
+    uint kg;      // 37
+    uint pad0;
+    uint pad1;
+} p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint g = (idx >> 6) % p.kg, n = ((idx >> 6) / p.kg) * 64u + (idx & 63u);
+    if (n >= p.n_pad) return;
+    float v[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) v[i] = 0.0;
+    if (n < p.n) {
+        uint py = n / p.pw, pxx = n % p.pw;
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            uint k = 16u * g + i;
+            if (k < 588u) {
+                uint ch = k / 196u, rem = k % 196u, ky = rem / 14u, kx = rem % 14u;
+                uint o = ((py * 14u + ky) * p.w + pxx * 14u + kx) * 3u + ch;
+                v[i] = p.px.v[o];
+            }
+        }
+    }
+    uint e = ((n >> 6) * p.kg + g) * 64u + (n & 63u);
+    p.dst.v[2u * e] = uvec4(h2(vec2(v[0], v[1])), h2(vec2(v[2], v[3])), h2(vec2(v[4], v[5])), h2(vec2(v[6], v[7])));
+    p.dst.v[2u * e + 1u] = uvec4(h2(vec2(v[8], v[9])), h2(vec2(v[10], v[11])), h2(vec2(v[12], v[13])), h2(vec2(v[14], v[15])));
+}

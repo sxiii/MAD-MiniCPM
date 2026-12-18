@@ -125,8 +125,8 @@ step "GPU: verify-window bit parity (DEFAULT matvec)"
 cargo test -p engine --release --test minicpm_spec minicpm_win_parity -- --ignored --nocapture --test-threads=1
 sync
 
-# KNOWN BUG: draft_run page-faults on the card (READ at 0x30c000, deterministic) and the
-# ring reset takes the desktop session down with it. Kept LAST so it never blocks the rest;
+# The draft_run page fault (READ at 0x30c000) is FIXED (e924759: the markov kernels read w1 rows
+# without a base address) and parity is green. Kept LAST so it never blocks the rest;
 # skip entirely with SKIP_DSPARK=1 if it misbehaves.
 if [ "${SKIP_DSPARK:-0}" != 1 ]; then
     step "GPU: DSpark drafter parity"
@@ -140,6 +140,12 @@ if [ "${SKIP_DSPARK:-0}" != 1 ]; then
         2>&1 | tee "$DUMPS/logs/dspark-trace.log" | tail -25
     sync
 fi
+
+step "GPU: SoViT vision tower parity (phase 5: engine::vit47 vs fp32 reference)"
+# MMproj only, no LLM weights: a synthetic 112×112 tile through the GPU tower and the
+# reference, rel_l2 < 1e-2. New kernels (vit47_*) compile into the engine on first build.
+MMPROJ="$MMPROJ" cargo test -p engine --release --test minicpmv_vit_gpu -- --ignored --nocapture --test-threads=1
+sync
 
 step "GPU: spec bench (target 350+ tok/s vs 249 baseline)"
 cargo test -p engine --release --test minicpm_spec minicpm_spec_bench -- --ignored --nocapture --test-threads=1

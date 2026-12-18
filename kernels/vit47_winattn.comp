@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// MiniCPM-V 4.7 tower: the merger's window attention — groups of 4 CONSECUTIVE tokens (the input
+// arrives already reordered window-contiguous by vit47_perm), block-diagonal by construction.
+//   o[4w + q] = softmax_k(q · k) · v over the window's 4 tokens, per head; q carries 1/sqrt(72)
+//   (applied by vit47_qkv_plain). f32 throughout; 72 dims per head, 16 heads.
+// Workgroup = (window, head): 288 threads. Phase 1: threads 0..15 = the 16 (q, k) dot products of
+// 72 dims; phase 2: threads 0..3 softmax the 4 scores per query; phase 3: thread = (q, d) sums the
+// 4 weighted values.
+#include "common.glsl"
+layout(local_size_x = 288) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf qkv;      // f32 [4·nwin][3][1152]
+    F32Buf o;        // f32 [4·nwin][1152]
+    uint nwin;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} p;
+const uint W = 1152u, HD = 72u;
+shared float sc[16];
+shared float ps[16];
+void main() {
+    uint win = gl_WorkGroupID.x, head = gl_WorkGroupID.y, t = gl_LocalInvocationIndex;
+    uint base = win * 4u;
+    if (t < 16u) {
+        uint q = t >> 2, k = t & 3u;
+        uint qb = (base + q) * 3u * W + head * HD;
+        uint kb = (base + k) * 3u * W + W + head * HD;
+        float s = 0.0;
+        [[unroll]] for (uint d = 0u; d < HD; d++) s += p.qkv.v[qb + d] * p.qkv.v[kb + d];
+        sc[t] = s;
+    }
+    barrier();
+    if (t < 4u) {
+        float m = sc[t * 4u];
+        m = max(m, max(sc[t * 4u + 1u], max(sc[t * 4u + 2u], sc[t * 4u + 3u])));
+        float sum = 0.0;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            float e = exp(sc[t * 4u + k] - m);
+            ps[t * 4u + k] = e;
+            sum += e;
+        }
+        [[unroll]] for (uint k = 0u; k < 4u; k++) ps[t * 4u + k] /= sum;
+    }
+    barrier();
+    if (t < 4u * HD) {
+        uint q = t / HD, d = t % HD;
+        float acc = 0.0;
+        [[unroll]] for (uint k = 0u; k < 4u; k++)
+            acc += ps[q * 4u + k] * p.qkv.v[(base + k) * 3u * W + 2u * W + head * HD + d];
+        p.o.v[(base + q) * W + head * HD + d] = acc;
+    }
+}

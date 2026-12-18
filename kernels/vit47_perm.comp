@@ -1,0 +1,21 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// MiniCPM-V 4.7 tower: row permutation / copy, f32. dst[t] = src[idx[t]] over `width` floats.
+// Serves the merger's window reorder, its inverse and the identity copy. Thread = one element.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf src;
+    U32Buf idx;      // u32[n]
+    F32Buf dst;
+    uint n;
+    uint width;
+    uint pad0;
+    uint pad1;
+} p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint t = idx / p.width, i = idx % p.width;
+    if (t >= p.n) return;
+    p.dst.v[idx] = p.src.v[p.idx.v[t] * p.width + i];
+}

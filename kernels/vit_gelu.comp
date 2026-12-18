@@ -8,6 +8,9 @@
 #include "f16split.glsl"
 layout(local_size_x = 256) in;
 layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
+// ERF = 1 (MiniCPM-V 4.7's final merger): GELU with the error function (Abramowitz & Stegun 7.1.26,
+// |error| < 1.5e-7) instead of the tanh approximation.
+layout(constant_id = 0) const uint ERF = 0;
 layout(push_constant, scalar) uniform P {
     F32Buf c;        // f32 [n][c_stride]
     F32Buf bias;     // f32 [16 kg]
@@ -17,6 +20,14 @@ layout(push_constant, scalar) uniform P {
     uint kg;
     uint c_stride;
 } p;
+float erf_pos(float x) {
+    const float P0 = 0.254829592, P1 = -0.284496736, P2 = 1.421413741, P3 = -1.453152027, P4 = 1.061405429;
+    float t = 1.0 / (1.0 + 0.3275911 * x);
+    return 1.0 - (((((P4 * t) + P3) * t + P2) * t + P1) * t + P0) * t * exp(-x * x);
+}
+float erf_(float x) {
+    return x < 0.0 ? -erf_pos(-x) : erf_pos(x);
+}
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     uint g = (idx >> 6) % p.kg, n = ((idx >> 6) / p.kg) * 64u + (idx & 63u);
@@ -26,7 +37,9 @@ void main() {
         v[i] = 0.0;
         if (n < p.n) {
             float x = p.c.v[n * p.c_stride + 16u * g + i] + p.bias.v[16u * g + i];
-            v[i] = 0.5 * x * (1.0 + tanh(0.7978845608028654 * x * (1.0 + 0.044715 * x * x)));
+            v[i] = ERF != 0u
+                ? 0.5 * x * (1.0 + erf_(x * 0.7071067811865475))
+                : 0.5 * x * (1.0 + tanh(0.7978845608028654 * x * (1.0 + 0.044715 * x * x)));
         }
     }
     uint e = ((n >> 6) * p.kg + g) * 64u + (n & 63u);

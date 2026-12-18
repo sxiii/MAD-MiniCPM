@@ -1,0 +1,59 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// MiniCPM-V 4.7 tower: residual add, LayerNorm (1152) and an f32 output — the merger's ln1 and the
+// post-LN, whose results feed the gather/perm kernels (f32), not a GEMM (no f16 pack).
+//   x[n] += c[n] + bias   (c != 0: the previous GEMM output; x is written back)
+//   dst[n] = (x[n] − mean) / sqrt(var + eps) · gamma + beta
+// Workgroup = one token, thread = one column group of 16 (72 of the 128 threads work), as vit_ln.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf x;        // f32 [n][1152], in / out
+    F32Buf c;        // f32 [n][c_stride] or 0
+    F32Buf bias;     // f32 [1152], with c
+    F32Buf gamma;    // f32 [1152]
+    F32Buf beta;     // f32 [1152]
+    F32Buf dst;      // f32 [n][1152] out
+    uint n;
+    uint c_stride;
+    float eps;
+    uint pad;
+} p;
+const uint W = 1152u, KG = 72u;
+shared float red[4];
+float group_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float s = red[0] + red[1] + red[2] + red[3];
+    barrier();
+    return s;
+}
+void main() {
+    uint n = gl_WorkGroupID.x, g = gl_LocalInvocationIndex;
+    bool live = g < KG && n < p.n;
+    float v[16];
+    float s = 0.0;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        v[i] = 0.0;
+        if (live) {
+            uint o = n * W + 16u * g + i;
+            v[i] = p.x.v[o];
+            if (uint64_t(p.c) != 0ul) {
+                v[i] += p.c.v[n * p.c_stride + 16u * g + i] + p.bias.v[16u * g + i];
+                p.x.v[o] = v[i];
+            }
+            s += v[i];
+        }
+    }
+    float mean = group_sum(s) / float(W);
+    float ss = 0.0;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        v[i] -= mean;
+        ss += live ? v[i] * v[i] : 0.0;
+    }
+    float inv = inversesqrt(group_sum(ss) / float(W) + p.eps);
+    if (!live) return;
+    [[unroll]] for (uint i = 0u; i < 16u; i++)
+        p.dst.v[n * W + 16u * g + i] = v[i] * inv * p.gamma.v[16u * g + i] + p.beta.v[16u * g + i];
+}

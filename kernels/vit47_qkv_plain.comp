@@ -1,0 +1,27 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// MiniCPM-V 4.7 tower: the merger attention's qkv prep — no RoPE, plain f32 out (vit47_winattn
+// consumes it; the tower blocks use vit_qkv's f16-tile path instead).
+//   dst[n][which][1152] = c[n][which·1152 + col] + bias[which·1152 + col]; q (which 0) is scaled
+//   by `scale` (1/sqrt(72)). Thread = one element.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf c;        // f32 [n][3456] (q | k | v)
+    F32Buf bias;     // f32 [3456]
+    F32Buf dst;      // f32 [n][3456], laid out [n][which][1152]
+    uint n;
+    float scale;
+    uint pad0;
+    uint pad1;
+} p;
+const uint W = 1152u;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint n = idx / (3u * W), o = idx % (3u * W);
+    if (n >= p.n) return;
+    uint which = o / W, col = o % W;
+    float v = p.c.v[n * 3u * W + o] + p.bias.v[o];
+    if (which == 0u) v *= p.scale;
+    p.dst.v[n * 3u * W + which * W + col] = v;
+}

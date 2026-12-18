@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// MiniCPM-V 4.7 tower: LayerNorm over the 4608-wide concatenated rows (the merger's ds_ln and the
+// final mm.input_norm) and the f16 pack for the next GEMM, K = 4608 = 288 groups of 16.
+//   dst[token] = (x[token] − mean) / sqrt(var + eps) · gamma + beta   over all 4608 values
+// Workgroup = one row, 288 threads (nine subgroups), thread = one column group of 16.
+// Rows in [n, n_pad) get zero tiles.
+#include "common.glsl"
+#include "f16split.glsl"
+layout(local_size_x = 288) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    F32Buf x;        // f32 [n][4608]
+    F32Buf gamma;    // f32 [4608]
+    F32Buf beta;     // f32 [4608]
+    D128 dst;
+    uint n;
+    uint n_pad;      // multiple of 64
+    float eps;
+    uint pad0;
+} p;
+const uint K = 4608u, KG = 288u;
+shared float red[9];
+float group_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float s = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7] + red[8];
+    barrier();
+    return s;
+}
+void main() {
+    uint n = gl_WorkGroupID.x, g = gl_LocalInvocationIndex;
+    bool live = n < p.n;
+    float v[16];
+    float s = 0.0;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        v[i] = 0.0;
+        if (live) {
+            v[i] = p.x.v[n * K + 16u * g + i];
+            s += v[i];
+        }
+    }
+    float mean = group_sum(s) / float(K);
+    float ss = 0.0;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        v[i] -= mean;
+        ss += live ? v[i] * v[i] : 0.0;
+    }
+    float inv = inversesqrt(group_sum(ss) / float(K) + p.eps);
+    [[unroll]] for (uint i = 0u; i < 16u; i++)
+        v[i] = live ? v[i] * inv * p.gamma.v[16u * g + i] + p.beta.v[16u * g + i] : 0.0;
+    uint e = ((n >> 6) * KG + g) * 64u + (n & 63u);
+    p.dst.v[2u * e] = uvec4(h2(vec2(v[0], v[1])), h2(vec2(v[2], v[3])), h2(vec2(v[4], v[5])), h2(vec2(v[6], v[7])));
+    p.dst.v[2u * e + 1u] = uvec4(h2(vec2(v[8], v[9])), h2(vec2(v[10], v[11])), h2(vec2(v[12], v[13])), h2(vec2(v[14], v[15])));
+}

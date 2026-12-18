@@ -10,6 +10,9 @@
 #include "common.glsl"
 #include "f16split.glsl"
 layout(local_size_x = 256) in;
+// NOROPE = 1 (MiniCPM-V 4.7's tower): no 2-D RoPE — q and k pass through with the bias and the
+// scale only (the rope table is not read).
+layout(constant_id = 0) const uint NOROPE = 0;
 layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
 layout(push_constant, scalar) uniform P {
     F32Buf c;        // f32 [n][3456]
@@ -32,8 +35,8 @@ void main() {
         if (n < p.n && d < HD) {
             uint o = which * W + head * HD;
             float self = p.c.v[n * 3u * W + o + d] + p.bias.v[o + d];
-            if (which == 2u) {
-                v[i] = self;
+            if (which == 2u || NOROPE != 0u) {
+                v[i] = which == 0u ? self * p.scale : self;
             } else {
                 uint j = d < HALF ? d : d - HALF, d2 = d < HALF ? d + HALF : d - HALF;
                 float other = p.c.v[n * 3u * W + o + d2] + p.bias.v[o + d2];
