@@ -658,3 +658,58 @@ and embedding rows. The good news from the code:
 
 Steps 3–5 of §11 stay as they are: when a MiniCPM server worker appears, the
 canvas API path is already wired; until then they are dormant, not wrong.
+## 13. Phase 7 — serving: the MiniCPM server worker (plan, 2026-12-18)
+
+The canvas path is proven end-to-end (§12); what remains of §11's dormancy is the
+server. The HTTP layer is engine-agnostic already: `App` renders the GGUF's own chat
+template (verified: MiniCPM-V's renders the image part as `<|IMAGE_PAD|>` — one token,
+248056 — inside the user header, and minijinja handles its macros), `expand` swaps the
+pad for the canvas cells + `VISION_START`/`VISION_END` and computes the chunk's
+absolute M-RoPE positions (`canvas_pos`, with the slack that keeps later text at the
+advanced positions), and `ImagePixels::Canvas::get_tiles` rebuilds the normalised tiles
+on a cache miss. What is missing is the worker: `engine_worker` is welded to the Qwen4
+`Decoder`/`Session`/`spec::Gen` machinery.
+
+**Design** (minimal, no session machinery):
+
+1. `tower.rs`: `Tower::load`/`Tower::rows` take `Option<&Decoder>` — the Canvas kind
+   never touches the Qwen4 decoder (it keeps its own buffers); the Grid kind refuses
+   `None`. The Qwen4 call sites pass `Some(..)`.
+2. `engine_worker::run_loop` + `Unload` become `pub(crate)` — the job-loop skeleton
+   (preload, broken state, unload ack, cancel, HUD) is engine-agnostic.
+3. New `crates/server/src/mini_worker.rs`: `MiniOptions { ctx ≤ MAX_CTX (16384), reserve,
+   idle, preload, vision, drafter, hud }`; `run()` = `run_loop` + a `serve()` that loads
+   (Gpu, gguf model, `weights::load`, `MiniCpmDecoder`, optional `DsparkDrafter` →
+   `MiniCpmSpec`, optional Tower), serves jobs one at a time (idle unload → teardown,
+   lazy reload), and destroys everything on the way out. A `Driver` enum dispatches
+   `prompt_step`/`prompt_cells`/`round` between spec and plain (no `--drafter`) mode.
+   One request: `reset()` (fresh sequence, identity M-RoPE), tower rows, then the prompt
+   fed token by token — at an image's `at`, `prompt_cells(cell0, rows, canvas_pos,
+   pos_0 + prompt_positions())` then `VISION_END` — the last prompt step's sample is the
+   first generated token; rounds (or plain steps) stream through the Sink with the cancel
+   flag, the think budget (`budget::Track`; v1 truncates at the budget, no forced close)
+   and the stop set (server eog + cfg.eos/pad). Penalties: the worker keeps the recent-token
+   history and draws `rnd` from `Mt19937` like the Qwen4 path (`SampleParams` is shared);
+   in a spec round all four window columns share one `prm` — a documented approximation,
+   correctness stays bounded by the window verify. `GenStats` filled with what the worker
+   knows (timings, draft counts as per-request deltas, image counts), session fields default.
+4. `main.rs`: detect `general.architecture == "qwen35moe"` on the `--model` header (the
+   CLI's check) before the Qwen4 option parsing; the mini branch parses its own small set
+   (`--ctx` ≤ 16384 default 4096, `--drafter`, `--mmproj` → `VisionTower::Canvas` with
+   cap = `vision::MAX_TOKENS`, sampling defaults, `--preload`, `--idle-unload`,
+   `--host/--port`, HUD) and spawns the mini worker on the same channel; Qwen4 flags
+   (spec/suffix/shortlist/prefill/kv/park/seqs/ngram/lora) do not apply and are refused.
+5. `scripts/serve-minicpm.sh` + a curl smoke (text chat, then a canvas image) for the
+   on-card run.
+
+Known v1 limits (noted, not fixed): no prefix reuse/parking/checkpoints (every request
+resets — `cache_prompt` is ignored), no think-budget forced close, no round log, no
+expert heat, penalties approximate inside a spec round, `--seqs` is 1 by construction.
+
+**Steps:**
+
+1. [ ] tower `Option<&Decoder>` + `run_loop` `pub(crate)`; server lib tests green (CPU).
+2. [ ] `mini_worker.rs` (Driver, serve, gen) + `main.rs` branch; `cargo test -p server`
+   and `--release` builds green (CPU).
+3. [ ] on-card: the user runs the server + the smoke script; text chat first, then the
+   canvas image through `/v1/chat/completions`; numbers into this section.
