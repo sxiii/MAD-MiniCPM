@@ -74,3 +74,44 @@ The win comes only from verifying the block in one batched target pass.
 2. CPU reference drafter (port `dspark.cpp` math) + parity vs llama.cpp proposals;
 3. GPU drafter kernels (inject + block + markov);
 4. verify pass integration + round driver; benchmark vs 249 tok/s.
+### Status (2026-12-18)
+
+1. ✅ feature taps — in `MiniCpmDecoder::record_into` (`dump_features()`), plus
+   per-column window taps `[cols][5][2048]` for the round driver.
+2. ✅ CPU reference drafter — `crates/reference/src/dspark.rs`, parity test
+   `dspark_parity.rs` **green**: proposals exact match with the llama.cpp oracle
+   (`[13, 1049, 369, ...]`), conf ±0.01, `l_out` rel-L2 0.009-0.022 (the fp16
+   KV-cache noise floor).
+3. ✅ GPU drafter — `crates/engine/src/minicpm_dspark.rs` + 8 SPIR-V kernels
+   (`dspark_{inject,prep,attn,swiglu,m,argmax,reduce,conf}.comp` +
+   `inc/rope256.glsl`). MatVec multi-column (cols=15, `lpr_override=16` for
+   fc K=10240 / ffn_down K=6144), target + drafter weights loaded separately
+   (`blk.*` name collision — no merge). GPU parity test
+   `crates/engine/tests/minicpm_dspark.rs` (needs ~20 GB free VRAM).
+4. ✅ verify + rounds — `MiniCpmDecoder::window/accept/flush` (4 columns,
+   lazy GDN commit via `gdn_conv_win`/`gdn_delta_win` + `GdnStore`),
+   `DsparkDrafter::inject_cols_*` (accepted columns' taps injected straight
+   from the window scratch), `minicpm_spec.rs` round driver + bench
+   `tests/minicpm_spec.rs`. Awaiting a free card for the first run.
+
+### The rope finding (the one that took the longest)
+
+The drafter GGUF has `dflash.rope.dimension_sections = [128, 0, 0, 0]` but
+**no** `rope.dimension_count`. llama.cpp's `llama_model_rope_type` therefore
+returns MROPE for the drafter, and `build_rope` calls `ggml_rope_multi` with
+`n_rot = n_embd_head_k = 256` (no `dimension_count` key to clamp it). With
+sections `[128, 0, 0, 0]` every pair index `i0/2 < 128 = sections[0]`, so the
+non-IMROPE branch of `mrope_cache_init` gives **all** pairs the temporal
+position — i.e. plain full-head NeoX rope over 256 dims: pairs `(d, d+128)`,
+`theta_d = pos · 1e7^(−2d/256)`.
+
+The first reference implementation rotated only 128 dims with pairs `(m, m+64)`
+(`theta = pos·1e7^(−m/64)`) — Qcur/Kcur rel-L2 0.62. The fix (`rope_dim` read
+from the GGUF, `ops::rope_cache(pos, 256, base)`) brought Qcur to 0.001 and
+the proposals to an exact match. On the GPU, `kernels/inc/rope256.glsl`
+reproduces the same ladder (f32 theta ladder, f64 sincos — bit-exact with the
+CPU `rope_cache`).
+
+Second fix from the same session: `sample_from_anchor = true` →
+`i_draft_beg = 0` → **all 15** Markov slots get the bias (the reference had
+`if i > 0`).
