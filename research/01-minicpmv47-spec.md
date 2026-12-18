@@ -1034,3 +1034,43 @@ optional) batched drafter and K > 4.
 at ~µs each is acceptable at K ≤ 4); ragged sequence lengths inside one window (per-sequence
 `cols` is already the MA1 contract); sampler parity (a batched column must sample bit-identically
 to its single-stream self — the per-column sampler dispatch already guarantees this).
+
+## 19. Item 9 — batching (measured: the aggregate inverts, 174 → 280)
+
+The §18 plan shipped as staged: 9a the decoder's sequence slots (`seq_cap`, slot-major arena,
+`wbatch` with the recording keyed by the active sequences' slot list, `zero_slot`/`copy_slot`
+migration), 9b the scheduler (`serve_jobs` drains the queue up to `seq_cap - 1` — slot 0 is the
+prompt scratch — `gen_batch`: prompts one at a time on slot 0, each migrated to its slot, then
+one interleaved forward per round). `--batch N` on the MiniCPM route; at the default 1 the drain
+never happens and the worker is the serialized one, byte for byte.
+
+No kernel changed: the projections/MoE/head read the weights once for the batch's columns and the
+column-relative kernels (`attn_prep`'s `step[0] + col`, the gdn window kernels' word-2 commit,
+`attn_sparse`'s `part[col]`) run per slot with the slot's pointers — the `record_window_seqs`
+(MA1) pattern all the way down. Three boot bugs on the way, all in the never-before-exercised
+startup path: the `--batch` whitelist miss, the arena plan that scaled the states and KV by
+`seq_cap` but not the commit stores (22.6 MB short at cap 4), and `copy_slot`'s shadowed bindings
+that multiplied an absolute device address by the slot stride (the migration copied from
+`0x1ace8000...`). The last one has a unit test pinning the offset arithmetic now.
+
+**The measurement** (run 20261219-003116, `SRV_ARGS="--batch 4"`, bench concurrency 4, n=256):
+
+| | baseline (§14) | item 9 |
+|---|---|---|
+| concurrent aggregate | 174 tok/s | **280 tok/s** |
+| single-stream decode (per stream) | 245/144/200/291 | 239/190/190/— |
+| text mode (single, unchanged path) | 245/144/200/291 | 240/146/199/290 ✓ |
+
+The per-stream 239 tok/s in a 3-way batch is the win in the open: the batched round costs about
+what a single-stream spec round costs, and three streams ride it. The aggregate is dragged by the
+bench's own shape — the 2+2 prompt retires after 7 tokens, one request arrived late (ttft 164 vs
+86 ms — the serialized prompt phase of a batch), and at n=256 the batch is up and down inside
+2.8 s, so formation/teardown is a large share. The text mode is the control: identical to the
+item-7 run to within a tok/s — the single-request path is untouched.
+
+**What is left (9d, optional)**: the batch decodes plain — no speculation inside it. A batched
+drafter (the DSpark model batched across slots like the trunk, then per-sequence verify columns
+grouped ≤ 4 — the §16 grouping code at d514d9b is the reference) would put the ~2.3× spec win
+back on top of the batch's ~1.6×. And the serialized prompt phase shows in the late arrival's
+ttft; a batched prefill is its own project. The aggregate now scales with the streams instead of
+fighting them — the §14 headroom is closed.
