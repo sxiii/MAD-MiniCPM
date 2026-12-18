@@ -85,14 +85,57 @@ fn tower_vs_reference() {
         sb as f64 / 1048576.0
     );
 
+    // `VIT47_BISECT=1`: the numeric stage bisection — every stage against the reference's traced
+    // intermediates. After block N the GPU residual carries the attention output but not the FFN's
+    // (that is the pending the next ln folds), so stage s's `x` is the reference's `ffn_inp-N`.
+    let bisect = std::env::var("VIT47_BISECT").is_ok();
     let mut ms: Vec<f64> = Vec::new();
     let mut got = Vec::new();
-    for _ in 0..3 {
-        let t = Instant::now();
-        got = tower.encode(&gpu, &px).unwrap();
-        ms.push(t.elapsed().as_secs_f64() * 1e3);
+    let mut want = Vec::new();
+    if bisect {
+        let mut traces: std::collections::HashMap<String, Vec<f32>> = Default::default();
+        let w = {
+            let mut tr = |name: &str, v: &[f32]| {
+                traces.insert(name.to_string(), v.to_vec());
+            };
+            RefVit47::new(&m, Act::F32).unwrap().forward(&px, Some(&mut tr))
+        };
+        want = w;
+        let (il, last) = (cfg.insert_lid as u32, (cfg.layers + 2) as u32);
+        for upto in 0..=last {
+            let gx = tower.bisect_stage(&gpu, &px, upto).unwrap();
+            let name = match upto {
+                0 => "pos_embed".to_string(),
+                s if s <= il + 1 => format!("ffn_inp-{}", s - 1),
+                s if s == il + 2 => "vit_merger_ds_out".to_string(),
+                s if s <= last - 1 => format!("ffn_inp-{}", s - 2),
+                _ => "merger_out (embeddings)".to_string(),
+            };
+            let rv: &[f32] = if upto == last { &want } else { &traces[&name] };
+            let bad = gx.iter().filter(|v| !v.is_finite()).count();
+            let (rl2, cos) = (rel_l2(&gx, rv), cosine(&gx, rv));
+            let mx = gx.iter().fold(0f32, |m, &v| m.max(v.abs()));
+            println!(
+                "bisect: stage {upto:>2} vs {name:>26}: rel_l2 {rl2:.2e}  cos {cos:.6}  max|x| {mx:.3}  non-finite {bad}"
+            );
+            if bad > 0 {
+                let first = gx.iter().position(|v| !v.is_finite()).unwrap();
+                let hi = (first + 4).min(gx.len());
+                eprintln!("  first non-finite at {first}: {:?}", &gx[first..hi]);
+                panic!("stage {upto} ({name}) produced non-finite values");
+            }
+            if upto == last {
+                got = gx;
+            }
+        }
+    } else {
+        for _ in 0..3 {
+            let t = Instant::now();
+            got = tower.encode(&gpu, &px).unwrap();
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        ms.sort_by(f64::total_cmp);
     }
-    ms.sort_by(f64::total_cmp);
     if !got.iter().all(|v| v.is_finite()) {
         let bad = got.iter().filter(|v| !v.is_finite()).count();
         let first = got.iter().position(|v| !v.is_finite()).unwrap();
@@ -109,14 +152,16 @@ fn tower_vs_reference() {
     let cells = (w / cfg.align()) * (h / cfg.align());
     assert_eq!(got.len(), cells * 2048, "{cells} cells × 2048");
 
-    let t1 = Instant::now();
-    let want = RefVit47::new(&m, Act::F32).unwrap().forward(&px, None);
-    println!(
-        "reference: {:.2} s; GPU encode: {:.1} ms (min {:.1})",
-        t1.elapsed().as_secs_f64(),
-        ms[2],
-        ms[0]
-    );
+    if !bisect {
+        let t1 = Instant::now();
+        want = RefVit47::new(&m, Act::F32).unwrap().forward(&px, None);
+        println!(
+            "reference: {:.2} s; GPU encode: {:.1} ms (min {:.1})",
+            t1.elapsed().as_secs_f64(),
+            ms[2],
+            ms[0]
+        );
+    }
     assert_eq!(got.len(), want.len());
 
     let (rl2, cos) = (rel_l2(&got, &want), cosine(&got, &want));

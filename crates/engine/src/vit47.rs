@@ -798,6 +798,12 @@ impl Vit47 {
         if (self.cfg.insert_lid + 2) as u32 == upto {
             return;
         }
+        // The merger's `x` is complete — mean, FFN and bias all added — so no GEMM output is
+        // pending after it. Handing the last block's pending on would make the first post-merger
+        // block's ln1 fold the merger's STALE ds_ffn_down output (still in `c`) into `x` with the
+        // wrong bias: a double-add of the FFN that poisons every value after it while keeping
+        // them all finite.
+        let mut pending = None;
         for il in (self.cfg.insert_lid + 1)..self.cfg.layers {
             pending = Some(self.block(r, 1 + 4 * il, il, nt, pending));
             if (il + 2) as u32 == upto {
@@ -876,8 +882,9 @@ impl Vit47 {
         Ok(floats(&mut self.io, self.lay.emb, cells * PROJ as usize).to_vec())
     }
 
-    /// Encodes one preprocessed tile: `[cells][2048]` embeddings, row-major over the cell grid.
-    pub fn encode(&mut self, gpu: &Gpu, px: &Pixels) -> Result<Vec<f32>> {
+    /// Geometry + the tile's pixels and the bias/position add rows on the device — the prefix of
+    /// both [`Self::encode`] and [`Self::bisect_stage`].
+    fn prep(&mut self, gpu: &Gpu, px: &Pixels) -> Result<()> {
         assert_eq!((px.w % self.cfg.align(), px.h % self.cfg.align()), (0, 0), "tile size");
         let (pw, ph) = ((px.w / self.cfg.patch) as u32, (px.h / self.cfg.patch) as u32);
         assert!(pw * ph <= self.max_patches, "tile of {} patches, built for {}", pw * ph, self.max_patches);
@@ -899,6 +906,14 @@ impl Vit47 {
                 }
             });
         self.wa = self.work.addr;
+        Ok(())
+    }
+
+    /// Encodes one preprocessed tile: `[cells][2048]` embeddings, row-major over the cell grid.
+    pub fn encode(&mut self, gpu: &Gpu, px: &Pixels) -> Result<Vec<f32>> {
+        self.prep(gpu, px)?;
+        let (pw, ph) = ((px.w / self.cfg.patch) as u32, (px.h / self.cfg.patch) as u32);
+        let g = self.geoms.get(&(pw, ph)).unwrap();
         if std::env::var("VIT47_BISECT").is_ok() {
             return self.encode_bisect(gpu, pw, ph);
         }
@@ -908,5 +923,34 @@ impl Vit47 {
         gpu.run(&cmds)?;
         let cells = (g.n / 16) as usize;
         Ok(floats(&mut self.io, self.lay.emb, cells * PROJ as usize).to_vec())
+    }
+
+    /// The tower up to stage `upto` (the [`Self::record_upto`] unit) in its own command buffer,
+    /// returning `x` — `[n][1152]` f32, the downsampled token count from the merger on — or the
+    /// `[cells][2048]` embeddings at the last stage. The host-side numeric bisection unit: after
+    /// block `N` the residual carries the attention output but not the FFN's (that is the pending),
+    /// so stage `s`'s `x` is the reference's `ffn_inp` of the matching block.
+    pub fn bisect_stage(&mut self, gpu: &Gpu, px: &Pixels, upto: u32) -> Result<Vec<f32>> {
+        self.prep(gpu, px)?;
+        let (pw, ph) = ((px.w / self.cfg.patch) as u32, (px.h / self.cfg.patch) as u32);
+        let last = (self.cfg.layers + 2) as u32;
+        assert!(upto <= last, "stage {upto} past the last ({last})");
+        {
+            let g = self.geoms.get(&(pw, ph)).unwrap();
+            let mut r = gpu.record(false)?;
+            self.record_upto(&mut r, g, upto);
+            let cmds = r.finish()?;
+            gpu.run(&cmds)?;
+        }
+        let g = self.geoms.get(&(pw, ph)).unwrap();
+        if upto == last {
+            let cells = g.cells as usize;
+            Ok(floats(&mut self.io, self.lay.emb, cells * PROJ as usize).to_vec())
+        } else {
+            let n = if (upto as usize) <= self.cfg.insert_lid + 1 { g.n } else { g.nds };
+            let mut xb = vec![0u8; (n * W * 4) as usize];
+            gpu.download(&self.work, self.lay.x, &mut xb)?;
+            Ok(xb.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+        }
     }
 }
