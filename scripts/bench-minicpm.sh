@@ -24,6 +24,8 @@ MODES=${MODES:-text,canvas}
 SEEDS=${SEEDS:-5}
 N=${N:-256}
 TEMP=${TEMP:-0.0}
+# concurrent mode's parallel request count (the bench's own default is 4)
+CONCUR=${CONCUR:-4}
 # extra server args, e.g. SRV_ARGS="--batch 4" for the batching benchmark (item 9)
 SRV_ARGS=${SRV_ARGS:-}
 URL=${BENCH_SERVER:-http://127.0.0.1:$PORT}
@@ -63,7 +65,7 @@ fi
 
 echo "bench -> $OUT (log: $OUT.log)"
 python3 tools/bench-minicpm.py --url "$URL" --mode "$MODES" --seeds "$SEEDS" --n "$N" --temp "$TEMP" \
-    --label "modes=$MODES seeds=$SEEDS n=$N temp=$TEMP" --out "$OUT"
+    --concurrency "$CONCUR" --label "modes=$MODES seeds=$SEEDS n=$N temp=$TEMP conc=$CONCUR" --out "$OUT"
 
 echo; echo "results: $OUT"
 echo "A/B diff two runs:  python3 - <<'PY'  # or jq -s, compare summary lines"
