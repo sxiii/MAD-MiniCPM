@@ -620,11 +620,26 @@ impl<'g> DsparkDrafter<'g> {
     /// One draft round: the 15-column block over the embeddings in [`DsparkDrafter::emb`]
     /// (column 0 = anchor, 1..14 = mask, host-written), attention over the `nctx` injected cells,
     /// the head, and the 15-step Markov chain. `anchor` seeds the chain's first `prev`.
+    /// The whole round in one recording: the five layers, the head, the Markov chain and the
+    /// confidence head, in that order. Every stage is also individually recordable
+    /// ([`DsparkDrafter::draft_layer_into`] & co); `draft_run` runs them as separate command
+    /// buffers under `DSPARK_BISECT=1` (stages) / `=2` (one layer / slot per run) so the last
+    /// marker before a page fault names the faulting stage.
     pub fn draft_into(&mut self, r: &mut Recorder<'_>, pos0: u32, nctx: u32, anchor: u32) {
-        let cols = BLOCK;
-        let w = self.w;
-        let c15 = Batch::cols(cols, 2048, 2048);
-        // res = emb
+        self.draft_seed_into(r);
+        for il in 0..NL as usize {
+            self.draft_layer_into(r, il, pos0, nctx);
+        }
+        self.draft_head_into(r);
+        self.draft_markov_init_into(r, anchor);
+        for i in 0..BLOCK {
+            self.draft_markov_slot_into(r, i);
+        }
+        self.draft_conf_into(r);
+    }
+
+    /// Seeds the residual stream from the embedding buffer the host wrote.
+    pub fn draft_seed_into(&mut self, r: &mut Recorder<'_>) {
         r.copy(
             &self.emb,
             0,
@@ -633,118 +648,128 @@ impl<'g> DsparkDrafter<'g> {
             BLOCK as u64 * 2048 * 4,
         );
         r.barrier();
-        for il in 0..NL as usize {
-            self.rms(r, self.res, w.an[il], self.xn, cols);
-            self.mv(r, GgmlType::Q8_0, w.q[il], 2048, 2048, self.xn, self.qf, &c15);
-            self.mv(
-                r,
-                GgmlType::Q8_0,
-                w.k[il],
-                2048,
-                512,
-                self.xn,
-                self.kf,
-                &Batch::cols(cols, 2048, 512),
-            );
-            self.mv(
-                r,
-                GgmlType::Q8_0,
-                w.v[il],
-                2048,
-                512,
-                self.xn,
-                self.vf,
-                &Batch::cols(cols, 2048, 512),
-            );
-            r.barrier();
-            r.dispatch(
-                &self.k_prep,
-                [12, cols, 1],
-                &PrepArgs {
-                    qf: self.qf,
-                    kf: self.kf,
-                    vf: self.vf,
-                    qn: w.qn[il],
-                    kn: w.kn[il],
-                    q: self.q,
-                    kb: self.kb,
-                    vb: self.vb,
-                    pos0,
-                    eps: self.eps,
-                    rope_scale: self.rope_scale,
-                    pad: 0,
-                },
-            );
-            r.barrier();
-            r.dispatch(
-                &self.k_attn,
-                [cols, N_Q, 1],
-                &AttnArgs {
-                    q: self.q,
-                    kc: self.kc,
-                    vc: self.vc,
-                    kb: self.kb,
-                    vb: self.vb,
-                    o: self.o,
-                    nctx,
-                    kv_off: il as u32 * self.ctx,
-                    scale: 1.0 / (HEAD as f32).sqrt(),
-                    pad: 0.0,
-                },
-            );
-            r.barrier();
-            self.mv(r, GgmlType::Q8_0, w.o[il], 2048, 2048, self.o, self.attn, &c15);
-            r.barrier();
-            self.axpy(r, self.attn, cols);
-            self.rms(r, self.res, w.fnorm[il], self.pf, cols);
-            self.mv(
-                r,
-                GgmlType::Q8_0,
-                w.gate[il],
-                2048,
-                6144,
-                self.pf,
-                self.gate,
-                &Batch::cols(cols, 2048, 6144),
-            );
-            self.mv(
-                r,
-                GgmlType::Q8_0,
-                w.up[il],
-                2048,
-                6144,
-                self.pf,
-                self.up,
-                &Batch::cols(cols, 2048, 6144),
-            );
-            r.barrier();
-            r.dispatch(
-                &self.k_swiglu,
-                [24, cols, 1],
-                &SwigluArgs {
-                    g: self.gate,
-                    u: self.up,
-                    h: self.h,
-                    n: 6144,
-                    pad: 0,
-                },
-            );
-            r.barrier();
-            self.mv(
-                r,
-                GgmlType::Q8_0,
-                w.down[il],
-                6144,
-                2048,
-                self.h,
-                self.dn,
-                &Batch::cols(cols, 6144, 2048),
-            );
-            r.barrier();
-            self.axpy(r, self.dn, cols);
-        }
+    }
+
+    /// One drafter layer over the 15-column block.
+    pub fn draft_layer_into(&mut self, r: &mut Recorder<'_>, il: usize, pos0: u32, nctx: u32) {
+        let cols = BLOCK;
+        let w = self.w;
+        let c15 = Batch::cols(cols, 2048, 2048);
+        self.rms(r, self.res, w.an[il], self.xn, cols);
+        self.mv(r, GgmlType::Q8_0, w.q[il], 2048, 2048, self.xn, self.qf, &c15);
+        self.mv(
+            r,
+            GgmlType::Q8_0,
+            w.k[il],
+            2048,
+            512,
+            self.xn,
+            self.kf,
+            &Batch::cols(cols, 2048, 512),
+        );
+        self.mv(
+            r,
+            GgmlType::Q8_0,
+            w.v[il],
+            2048,
+            512,
+            self.xn,
+            self.vf,
+            &Batch::cols(cols, 2048, 512),
+        );
+        r.barrier();
+        r.dispatch(
+            &self.k_prep,
+            [12, cols, 1],
+            &PrepArgs {
+                qf: self.qf,
+                kf: self.kf,
+                vf: self.vf,
+                qn: w.qn[il],
+                kn: w.kn[il],
+                q: self.q,
+                kb: self.kb,
+                vb: self.vb,
+                pos0,
+                eps: self.eps,
+                rope_scale: self.rope_scale,
+                pad: 0,
+            },
+        );
+        r.barrier();
+        r.dispatch(
+            &self.k_attn,
+            [cols, N_Q, 1],
+            &AttnArgs {
+                q: self.q,
+                kc: self.kc,
+                vc: self.vc,
+                kb: self.kb,
+                vb: self.vb,
+                o: self.o,
+                nctx,
+                kv_off: il as u32 * self.ctx,
+                scale: 1.0 / (HEAD as f32).sqrt(),
+                pad: 0.0,
+            },
+        );
+        r.barrier();
+        self.mv(r, GgmlType::Q8_0, w.o[il], 2048, 2048, self.o, self.attn, &c15);
+        r.barrier();
+        self.axpy(r, self.attn, cols);
+        self.rms(r, self.res, w.fnorm[il], self.pf, cols);
+        self.mv(
+            r,
+            GgmlType::Q8_0,
+            w.gate[il],
+            2048,
+            6144,
+            self.pf,
+            self.gate,
+            &Batch::cols(cols, 2048, 6144),
+        );
+        self.mv(
+            r,
+            GgmlType::Q8_0,
+            w.up[il],
+            2048,
+            6144,
+            self.pf,
+            self.up,
+            &Batch::cols(cols, 2048, 6144),
+        );
+        r.barrier();
+        r.dispatch(
+            &self.k_swiglu,
+            [24, cols, 1],
+            &SwigluArgs {
+                g: self.gate,
+                u: self.up,
+                h: self.h,
+                n: 6144,
+                pad: 0,
+            },
+        );
+        r.barrier();
+        self.mv(
+            r,
+            GgmlType::Q8_0,
+            w.down[il],
+            6144,
+            2048,
+            self.h,
+            self.dn,
+            &Batch::cols(cols, 6144, 2048),
+        );
+        r.barrier();
+        self.axpy(r, self.dn, cols);
+    }
+
+    /// The output norm and the target's Q6_K head over the block, one multi-column pass.
+    pub fn draft_head_into(&mut self, r: &mut Recorder<'_>) {
+        let cols = BLOCK;
+        let w = self.w;
         self.rms(r, self.res, w.out_n, self.hids, cols);
-        // the target's Q6_K head, one multi-column pass
         self.mv(
             r,
             self.head_ty,
@@ -756,67 +781,76 @@ impl<'g> DsparkDrafter<'g> {
             &Batch::cols(cols, 2048, N_VOCAB),
         );
         r.barrier();
-        // the Markov chain: m_0 = w1[anchor]; per slot: bias = w2·m, argmax(logits + bias),
-        // the reduce writes the proposal and gathers the next m
+    }
+
+    /// The Markov chain's seed: m_0 = w1[anchor].
+    pub fn draft_markov_init_into(&mut self, r: &mut Recorder<'_>, anchor: u32) {
         r.dispatch(
             &self.k_m,
             [1, 1, 1],
             &MArgs {
-                w1: w.w1,
+                w1: self.w.w1,
                 tok: anchor,
                 m: self.mbuf,
                 pad: 0,
             },
         );
         r.barrier();
-        for i in 0..BLOCK {
-            self.mv(
-                r,
-                GgmlType::Q8_0,
-                w.w2,
-                256,
-                N_VOCAB,
-                self.mbuf + i as u64 * 256 * 4,
-                self.bias,
-                &Batch::ONE,
-            );
-            r.barrier();
-            r.dispatch(
-                &self.k_argmax,
-                [NCH, 1, 1],
-                &ArgmaxArgs {
-                    logits: self.logits,
-                    bias: self.bias,
-                    part: self.part,
-                    i,
-                    n: N_VOCAB,
-                    nch: NCH,
-                    pad: 0,
-                },
-            );
-            r.barrier();
-            r.dispatch(
-                &self.k_reduce,
-                [1, 1, 1],
-                &ReduceArgs {
-                    part: self.part,
-                    prop: self.prop,
-                    w1: w.w1,
-                    m: self.mbuf + (i + 1) as u64 * 256 * 4,
-                    i,
-                    nch: NCH,
-                    pad: 0,
-                },
-            );
-            r.barrier();
-        }
+    }
+
+    /// One Markov slot: bias = w2·m_i, argmax(logits_i + bias), the proposal and m_{i+1}.
+    pub fn draft_markov_slot_into(&mut self, r: &mut Recorder<'_>, i: u32) {
+        let w = self.w;
+        self.mv(
+            r,
+            GgmlType::Q8_0,
+            w.w2,
+            256,
+            N_VOCAB,
+            self.mbuf + i as u64 * 256 * 4,
+            self.bias,
+            &Batch::ONE,
+        );
+        r.barrier();
+        r.dispatch(
+            &self.k_argmax,
+            [NCH, 1, 1],
+            &ArgmaxArgs {
+                logits: self.logits,
+                bias: self.bias,
+                part: self.part,
+                i,
+                n: N_VOCAB,
+                nch: NCH,
+                pad: 0,
+            },
+        );
+        r.barrier();
+        r.dispatch(
+            &self.k_reduce,
+            [1, 1, 1],
+            &ReduceArgs {
+                part: self.part,
+                prop: self.prop,
+                w1: w.w1,
+                m: self.mbuf + (i + 1) as u64 * 256 * 4,
+                i,
+                nch: NCH,
+                pad: 0,
+            },
+        );
+        r.barrier();
+    }
+
+    /// The confidence head.
+    pub fn draft_conf_into(&mut self, r: &mut Recorder<'_>) {
         r.dispatch(
             &self.k_conf,
-            [cols, 1, 1],
+            [BLOCK, 1, 1],
             &ConfArgs {
                 hids: self.hids,
                 m: self.mbuf,
-                cw: w.cw,
+                cw: self.w.cw,
                 conf: self.conf,
                 cb: self.w.cb,
                 pad: 0,
@@ -884,9 +918,70 @@ impl<'g> DsparkDrafter<'g> {
             let o = c * 2048 * 4;
             b[o..o + mrow.len() * 4].copy_from_slice(bytemap(&mrow));
         }
-        let mut r = self.gpu.record(self.timed)?;
-        self.draft_into(&mut r, pos0, nctx, anchor);
-        self.gpu.run(&r.finish()?)?;
+        // DSPARK_BISECT=1: one command buffer per stage, =2: one per layer / Markov slot — the
+        // last "bisect:" line before a page fault names the faulting stage. The per-stage runs
+        // see the same buffers (res re-seeded from emb), so only the fault localisation matters.
+        let bisect: u32 = std::env::var("DSPARK_BISECT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        match bisect {
+            0 => {
+                let mut r = self.gpu.record(self.timed)?;
+                self.draft_into(&mut r, pos0, nctx, anchor);
+                self.gpu.run(&r.finish()?)?;
+            }
+            1 => {
+                for (name, stage) in [("layers", 0u32), ("head", 1), ("markov", 2), ("conf", 3)] {
+                    eprintln!("  bisect: {name}");
+                    let mut r = self.gpu.record(self.timed)?;
+                    match stage {
+                        0 => {
+                            self.draft_seed_into(&mut r);
+                            for il in 0..NL as usize {
+                                self.draft_layer_into(&mut r, il, pos0, nctx);
+                            }
+                        }
+                        1 => self.draft_head_into(&mut r),
+                        2 => {
+                            self.draft_markov_init_into(&mut r, anchor);
+                            for i in 0..BLOCK {
+                                self.draft_markov_slot_into(&mut r, i);
+                            }
+                        }
+                        _ => self.draft_conf_into(&mut r),
+                    }
+                    self.gpu.run(&r.finish()?)?;
+                }
+            }
+            _ => {
+                for il in 0..NL as usize {
+                    eprintln!("  bisect: layer {il}");
+                    let mut r = self.gpu.record(self.timed)?;
+                    self.draft_seed_into(&mut r);
+                    self.draft_layer_into(&mut r, il, pos0, nctx);
+                    self.gpu.run(&r.finish()?)?;
+                }
+                eprintln!("  bisect: head");
+                let mut r = self.gpu.record(self.timed)?;
+                self.draft_head_into(&mut r);
+                self.gpu.run(&r.finish()?)?;
+                eprintln!("  bisect: markov init");
+                let mut r = self.gpu.record(self.timed)?;
+                self.draft_markov_init_into(&mut r, anchor);
+                self.gpu.run(&r.finish()?)?;
+                for i in 0..BLOCK {
+                    eprintln!("  bisect: markov slot {i}");
+                    let mut r = self.gpu.record(self.timed)?;
+                    self.draft_markov_slot_into(&mut r, i);
+                    self.gpu.run(&r.finish()?)?;
+                }
+                eprintln!("  bisect: conf");
+                let mut r = self.gpu.record(self.timed)?;
+                self.draft_conf_into(&mut r);
+                self.gpu.run(&r.finish()?)?;
+            }
+        }
         let mut pb = [0u8; BLOCK as usize * 4];
         self.gpu
             .download(&self.arena.buffer, self.prop - self.base(), &mut pb)?;
