@@ -93,8 +93,8 @@ pub(crate) struct DeltaWinArgs {
 unsafe impl Args for DeltaWinArgs {}
 
 /// Per-layer inputs of the last verify window (TODO 6.4), kept so that the next window can commit the
-/// accepted prefix into the state: raw conv inputs f32[4][8192], conv outputs q | k | v f32[4][8192],
-/// beta / alpha logits f32[4][64].
+/// accepted prefix into the state: raw conv inputs f32[cols][8192], conv outputs q | k | v
+/// f32[cols][8192], beta / alpha logits f32[cols][64]. `cols` is the engine's verify-window width.
 #[derive(Clone, Copy, Debug)]
 pub struct GdnStore {
     pub raw: u64,
@@ -103,6 +103,11 @@ pub struct GdnStore {
 }
 
 impl GdnStore {
+    /// The store of a `cols`-wide verify window.
+    pub fn bytes(cols: u64) -> [u64; 3] {
+        [cols * 8192 * 4, cols * 8192 * 4, cols * 64 * 4]
+    }
+    /// The qwen4 engine's 4-column window ([`crate::decode::MAX_COLS`]).
     pub const BYTES: [u64; 3] = [4 * 8192 * 4, 4 * 8192 * 4, 4 * 64 * 4];
 }
 

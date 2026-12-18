@@ -1,10 +1,10 @@
 //! DSpark speculation rounds for MiniCPM-V 4.7 (phase 4): the drafter proposes, the trunk verifies a
-//! window of `[anchor, p1..p3]`, the accepted prefix commits and its feature taps feed the next
-//! round's inject.
+//! window of `[anchor, p1..p(WIN_COLS-1)]`, the accepted prefix commits and its feature taps feed
+//! the next round's inject.
 //!
 //! ```text
 //! round:  proposals = drafter.draft(anchor, pos0)               (15, greedy Markov chain)
-//!         window [anchor, p1, p2, p3] at pos0                   (trunk, one sample per column)
+//!         window [anchor, p1 .. p(WIN_COLS-1)] at pos0          (trunk, one sample per column)
 //!         accept: walk the columns; column i's sample t_i is taken; stop when t_i != p_{i+1} or
 //!         t_i ends the generation; if every draft matched, the last column's sample is taken too
 //!         accept(n): the window's first n columns join the sequence; inject their taps (from the
@@ -128,8 +128,8 @@ impl<'g, 'm> MiniCpmSpec<'g, 'm> {
         Ok(())
     }
 
-    /// One speculation round: draft, verify `[anchor, p1..p3]`, accept, inject the accepted taps.
-    /// Returns the round's outcome; `anchor` sits at `pos0` (the sequence's next position).
+    /// One speculation round: draft, verify `[anchor, p1..p(WIN_COLS-1)]`, accept, inject the
+    /// accepted taps. Returns the round's outcome; `anchor` sits at `pos0` (the next position).
     pub fn round(
         &mut self,
         anchor: u32,
@@ -138,15 +138,17 @@ impl<'g, 'm> MiniCpmSpec<'g, 'm> {
         nctx: u32,
     ) -> Result<RoundOut> {
         let t_round = Instant::now();
-        // draft: only the proposals the window verifies (WIN_COLS-1 = 3); the remaining Markov
+        // draft: only the proposals the window verifies (WIN_COLS-1); the remaining Markov
         // slots and the conf head would be full-vocab mat-vecs nothing consumes (~4 ms a round)
         let t = Instant::now();
         let draft = self
             .drafter
             .draft_run_n(anchor, pos0, nctx, (WIN_COLS - 1) as u32)?;
         let draft_s = t.elapsed().as_secs_f64();
-        // window [anchor, p1, p2, p3]
-        let toks = [anchor, draft.proposals[0], draft.proposals[1], draft.proposals[2]];
+        // window [anchor, p1 .. p(WIN_COLS-1)]
+        let toks: Vec<u32> = std::iter::once(anchor)
+            .chain(draft.proposals[..WIN_COLS as usize - 1].iter().copied())
+            .collect();
         let t = Instant::now();
         let outs: Vec<SampleOut> = self.dec.window(&toks, pos0, prm)?;
         let window_s = t.elapsed().as_secs_f64();
@@ -156,8 +158,8 @@ impl<'g, 'm> MiniCpmSpec<'g, 'm> {
         let mut confirmed = 0usize;
         for i in 0..WIN_COLS as usize {
             taken.push(samples[i]);
-            // the last column verifies no draft — its sample is the bonus token after p3, so it
-            // always joins the sequence (toks[i + 1] would be out of bounds there)
+            // the last column verifies no draft — its sample is the bonus token after the last
+            // proposal, so it always joins the sequence (toks[i + 1] is out of bounds there)
             if i + 1 == WIN_COLS as usize {
                 confirmed = i + 1;
                 break;

@@ -47,12 +47,12 @@ pub const STEP_PARAMS: u64 = 64;
 pub const STEP_OUT: u64 = 384;
 pub const STEP_EMB: u64 = 1024;
 
-/// Verify window (phase 4): up to [`WIN_COLS`] columns — the DSpark round verifies `[anchor, p1..p3]`.
+/// Verify window (phase 4): up to [`WIN_COLS`] columns — the DSpark round verifies `[anchor, p1..p(WIN_COLS-1)]`.
 /// Same width as the qwen4exp decoder's `MAX_COLS`; every kernel used here already takes the column
 /// count (rms / axpy grid y, `attn_prep` grid y, `attn_sparse` DENSE col = grid y >> 1,
 /// `attn_combine` grid y, `gdn_conv_win` / `gdn_delta_win` `cols`, MoE `record_cols`, sampler
 /// `record_cols`, batched mat-vecs).
-pub const WIN_COLS: u32 = 4;
+pub const WIN_COLS: u32 = 6;
 /// Word 2 of the step buffer: columns of the previous window to commit into the recurrent state
 /// (gdn.rs `STEP_COMMIT_WORD`; the window kernels read it before their own columns).
 pub const WSTEP_COMMIT: u64 = 8;
@@ -382,7 +382,7 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
                 + 5 * 2048 * 4 // wtaps
                 + N_VOCAB as u64 * 4 // wlogits
                 + cand_bytes(N_VOCAB)) // wcand
-            + (n_gdn * GdnStore::BYTES.iter().sum::<u64>()); // commit stores
+            + (n_gdn * GdnStore::bytes(WIN_COLS as u64).iter().sum::<u64>()); // commit stores
         // slack for the arena's 256-byte alignment padding of the ~35 small allocations
         const SLACK: u64 = 8 << 20;
         gpu.check_budget(Heap::Device, states_b + kv_b + scratch_b + snap_b + feat_b + win_b + wsnap_b + SLACK, 1 << 30)?;
@@ -473,12 +473,13 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
         let wtaps = wcol(5 * 2048 * 4)?;
         let wlogits = wcol(N_VOCAB as u64 * 4)?;
         let wcand = wcol(cand_bytes(N_VOCAB))?;
+        let store_b = GdnStore::bytes(cw);
         let mut stores = Vec::with_capacity(n_gdn as usize);
         for _ in 0..n_gdn {
             let st = GdnStore {
-                raw: a(GdnStore::BYTES[0])?,
-                qkv: a(GdnStore::BYTES[1])?,
-                ba: a(GdnStore::BYTES[2])?,
+                raw: a(store_b[0])?,
+                qkv: a(store_b[1])?,
+                ba: a(store_b[2])?,
             };
             stores.push(st);
         }
