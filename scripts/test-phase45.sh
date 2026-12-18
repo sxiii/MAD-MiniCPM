@@ -31,6 +31,7 @@ cargo test -p reference --release --test dspark_parity -- --ignored --nocapture
 
 step "CPU: vision geometry (slicing) unit tests"
 cargo test -p vision --release
+export MINICPMV_DUMP=$DUMPS/vision
 
 step "CPU: vision oracle dumps (mmproj only, no GPU)"
 for img in "small 400 300" "large 1000 800"; do
@@ -65,6 +66,9 @@ if [ ! -f "$DUMPS/vision/small-f/embd.bin" ]; then
         --image "$DUMPS/vision/small.rgb" 400 300 \
         -f pos_embed -f layer_out -f vit_merger -f post_ln -f merger_normed -f merger_out -f ffn_inp -f attn_out || exit 1
 fi
+
+step "CPU: MiniCPM-V 4.7 tower parity vs mtmd oracle (400×300, 127 tensors)"
+cargo test -p reference --release --test minicpmv_vit -- --ignored --nocapture
 
 # ---------------------------------------------------------------- GPU (needs free VRAM)
 step "GPU: preflight — VRAM must be nearly free"
