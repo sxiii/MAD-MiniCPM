@@ -5,6 +5,12 @@
 #   ./scripts/test-phase45.sh
 #
 # Dumps live in ~/dumps (persistent; /tmp gets wiped on reboot).
+#
+#   GPU_ONLY=1 ./scripts/test-phase45.sh   — skip the CPU part (already green), go straight to GPU.
+#
+# Everything is tee'd to ~/dumps/logs/phase45-<timestamp>.log AND a marker file is fsync'd
+# after every step, so after a hard reboot you can see exactly which GPU test killed the box.
+# After a crash run: ./scripts/collect-fault.sh
 set -u
 cd "$(dirname "$0")/.."
 
@@ -15,12 +21,25 @@ MMPROJ=$REPO/mmproj-model-f16.gguf
 DUMPS=$HOME/dumps
 THREADS=${THREADS:-12}
 
-mkdir -p "$DUMPS/dspark-dump" "$DUMPS/vision"
-export MINICPM_GGUF=$TARGET DSPARK_GGUF=$DRAFTER DSPARK_DUMP=$DUMPS/dspark-dump
+mkdir -p "$DUMPS/dspark-dump" "$DUMPS/vision" "$DUMPS/logs"
+LOG=$DUMPS/logs/phase45-$(date +%Y%m%d-%H%M%S).log
+MARK=$DUMPS/logs/phase45.current
+exec > >(tee -a "$LOG") 2>&1
+echo "log: $LOG"
+echo "started: $(date -Is)"
 
-step() { printf '\n=== %s ===\n' "$*"; }
+export MINICPM_GGUF=$TARGET DSPARK_GGUF=$DRAFTER DSPARK_DUMP=$DUMPS/dspark-dump
+export RUST_BACKTRACE=1
+trap 'sync' EXIT
+
+step() {
+    printf '\n=== %s ===\n' "$*"
+    printf '%s  (started %s)\n' "$*" "$(date -Is)" > "$MARK"
+    sync
+}
 
 # ---------------------------------------------------------------- CPU parity (no GPU)
+if [ "${GPU_ONLY:-0}" != 1 ]; then
 step "CPU: DSpark drafter parity vs llama.cpp dump"
 if [ ! -f "$DUMPS/dspark-dump/r0/path.txt" ]; then
     echo "regenerating oracle dump (CPU, ~minutes)..."
@@ -69,27 +88,43 @@ fi
 
 step "CPU: MiniCPM-V 4.7 tower parity vs mtmd oracle (400×300, 127 tensors)"
 cargo test -p reference --release --test minicpmv_vit -- --ignored --nocapture
+sync
+fi  # end GPU_ONLY guard
 
 # ---------------------------------------------------------------- GPU (needs free VRAM)
 step "GPU: preflight — VRAM must be nearly free"
 rocm-smi --showmemuse 2>/dev/null | grep -i 'VRAM%' || true
-read -r -p "GPU tests need ~20 GB free VRAM (stop the qwen4 server first). Continue? [y/N] " ans
-case "$ans" in [yY]*) ;; *) echo "skipping GPU tests"; exit 0 ;; esac
+if [ "${GPU_ONLY:-0}" != 1 ]; then
+    read -r -p "GPU tests need ~20 GB free VRAM (stop the qwen4 server first). Continue? [y/N] " ans
+    case "$ans" in [yY]*) ;; *) echo "skipping GPU tests"; exit 0 ;; esac
+fi
+
+# Snapshot kernel log now, so anything the card prints before we die is on disk even if
+# the box reboots and dmesg's ring buffer rotates.
+{ dmesg 2>/dev/null || sudo -n dmesg 2>/dev/null || echo "(dmesg needs sudo — run collect-fault.sh after a crash)"; } \
+    | tail -n 300 > "$LOG.dmesg-before"
 
 # One test per process, serially: two decoders in parallel OOM each other (and a GPU page
-# fault in one takes the whole card down with it).
+# fault in one takes the whole card down with it). Each step fsyncs its marker so a reboot
+# leaves a breadcrumb of exactly which test ran last.
 step "GPU: DSpark drafter parity (dumped feats → GPU drafter vs llama.cpp path)"
 cargo test -p engine --release --test minicpm_dspark -- --ignored --nocapture --test-threads=1
+sync
 
-step "GPU: verify-window bit parity"
+step "GPU: verify-window bit parity (CONSERVATIVE matvec: MV_WAVE4=32 MV_NARROW= MVD=0)"
 # First attempt with the conservative matvec forms (skeleton wave32, no narrow VLPR rules, no
-# rows-walking): if the 2026-12-18 page fault came from a 4-column wave64/narrow variant for a
-# MiniCPM-only shape, this pass. If it passes and the default run below faults, the bug is in
-# exactly the knob you removed. If it faults too, capture: sudo dmesg | grep -iE 'amdgpu|fault' | tail -30
+# rows-walking): if the page fault came from a 4-column wave64/narrow variant for a MiniCPM-only
+# shape, this pass. If it passes and the default run below faults, the bug is in exactly the knob
+# you removed. If this faults too, the box reboots — run ./scripts/collect-fault.sh.
 MV_WAVE4=32 MV_NARROW= MVD=0 cargo test -p engine --release --test minicpm_spec minicpm_win_parity -- --ignored --nocapture --test-threads=1
+sync
+
+step "GPU: verify-window bit parity (DEFAULT matvec)"
 cargo test -p engine --release --test minicpm_spec minicpm_win_parity -- --ignored --nocapture --test-threads=1
+sync
 
 step "GPU: spec bench (target 350+ tok/s vs 249 baseline)"
 cargo test -p engine --release --test minicpm_spec minicpm_spec_bench -- --ignored --nocapture --test-threads=1
+sync
 
 step "done"
