@@ -125,10 +125,6 @@ step "GPU: verify-window bit parity (DEFAULT matvec)"
 cargo test -p engine --release --test minicpm_spec minicpm_win_parity -- --ignored --nocapture --test-threads=1
 sync
 
-step "GPU: spec bench (target 350+ tok/s vs 249 baseline)"
-cargo test -p engine --release --test minicpm_spec minicpm_spec_bench -- --ignored --nocapture --test-threads=1
-sync
-
 # KNOWN BUG: draft_run page-faults on the card (READ at 0x30c000, deterministic) and the
 # ring reset takes the desktop session down with it. Kept LAST so it never blocks the rest;
 # skip entirely with SKIP_DSPARK=1 until the OOB read is fixed.
@@ -141,5 +137,9 @@ if [ "${SKIP_DSPARK:-0}" != 1 ]; then
         2>&1 | tee "$DUMPS/logs/dspark-trace.log" | tail -25
     sync
 fi
+
+step "GPU: spec bench (target 350+ tok/s vs 249 baseline)"
+cargo test -p engine --release --test minicpm_spec minicpm_spec_bench -- --ignored --nocapture --test-threads=1
+sync
 
 step "done"
