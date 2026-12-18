@@ -9,6 +9,7 @@ pub use gguf;
 
 mod config;
 pub mod geom;
+pub mod minicpmv;
 pub mod prep;
 pub mod video;
 pub use config::*;
