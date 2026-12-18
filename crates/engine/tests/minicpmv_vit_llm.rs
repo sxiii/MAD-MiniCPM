@@ -67,17 +67,42 @@ fn synthetic(w: usize, h: usize) -> Vec<u8> {
         .collect()
 }
 
+/// CPU-side sanity: where the test looks for its files.
+#[test]
+fn locate_files() {
+    let (model, mmp) = (
+        find("MINICPM_GGUF", "MiniCPM-V-4_7-35B-A3B-IQ4_XS.gguf"),
+        find("MMPROJ", "mmproj-model-f16.gguf"),
+    );
+    println!("model: {model:?}\nmmproj: {mmp:?}");
+    assert!(model.is_some() && mmp.is_some(), "the checkout's model files");
+}
+
 #[test]
 #[ignore = "GPU"]
 fn canvas_prompt() {
-    let (Some(model), Some(mmp)) = (
+    let (model, mmp) = (
         find("MINICPM_GGUF", "MiniCPM-V-4_7-35B-A3B-IQ4_XS.gguf"),
         find("MMPROJ", "mmproj-model-f16.gguf"),
-    ) else {
-        return eprintln!("model or mmproj absent, skipped");
+    );
+    if model.is_none() || mmp.is_none() {
+        eprintln!("skip: model {model:?} or mmproj {mmp:?} not found");
+        return;
+    }
+    let (model, mmp) = (model.unwrap(), mmp.unwrap());
+    let w = match model::Weights::open(&model) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("skip: cannot open {model:?}: {e}");
+            return;
+        }
     };
-    let (Ok(w), Ok(mm)) = (model::Weights::open(model), gguf::Model::open(mmp)) else {
-        return eprintln!("model or mmproj absent, skipped");
+    let mm = match gguf::Model::open(&mmp) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("skip: cannot open {mmp:?}: {e}");
+            return;
+        }
     };
     let cfg = Config47::from_gguf(&mm).unwrap();
     let (w_px, h_px) = (224usize, 224usize);
