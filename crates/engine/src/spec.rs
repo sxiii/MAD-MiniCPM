@@ -23,7 +23,7 @@ use chunks::{Chunks, chunk_min};
 mod header;
 mod images;
 mod machine;
-pub use images::ImageCells;
+pub use images::{Canvas, ImageCells};
 mod resume;
 mod route;
 pub use machine::*;
