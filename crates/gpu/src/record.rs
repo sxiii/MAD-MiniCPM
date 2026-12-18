@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// `AMD_ENGINE_TRACE=1`: log every recorded dispatch / copy / fill and every buffer allocation —
+/// the breadcrumb that names the kernel a page fault came from.
+pub(crate) fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AMD_ENGINE_TRACE").is_ok_and(|v| v != "0"))
+}
+
 pub struct Kernel {
     pub(crate) pipeline: vk::Pipeline,
     pub name: &'static str,
@@ -81,6 +88,9 @@ impl<'g> Recorder<'g> {
     }
 
     /// Records one dispatch of `k` with `groups` workgroups and `args` as push constants.
+    ///
+    /// With `AMD_ENGINE_TRACE=1` every dispatch / copy / fill goes to stderr as it is recorded —
+    /// the last line before a page fault names the kernel that addressed the bad memory.
     pub fn dispatch<A: Args>(&mut self, k: &Kernel, groups: [u32; 3], args: &A) {
         let size = size_of::<A>();
         assert!(
@@ -105,6 +115,9 @@ impl<'g> Recorder<'g> {
             d.cmd_dispatch(self.cb, groups[0], groups[1], groups[2]);
         }
         self.n_dispatch += 1;
+        if trace() {
+            eprintln!("  trace: dispatch {} [{}, {}, {}]", k.name, groups[0], groups[1], groups[2]);
+        }
         self.after(k.name);
     }
 
@@ -150,6 +163,12 @@ impl<'g> Recorder<'g> {
     pub fn copy(&mut self, src: &Buffer, src_off: u64, dst: &Buffer, dst_off: u64, size: u64) {
         src.check("copy source", src_off, size);
         dst.check("copy destination", dst_off, size);
+        if trace() {
+            eprintln!(
+                "  trace: copy {:#x}+{} -> {:#x}+{} ({} B)",
+                src.addr, src_off, dst.addr, dst_off, size
+            );
+        }
         let region = vk::BufferCopy {
             src_offset: src_off,
             dst_offset: dst_off,

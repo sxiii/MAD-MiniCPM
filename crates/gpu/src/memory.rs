@@ -196,6 +196,9 @@ impl Gpu {
             let addr = self
                 .device
                 .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
+            if crate::record::trace() {
+                eprintln!("  trace: buffer {addr:#x} + {size} B ({heap:?})");
+            }
             self.tally(heap, size, true);
             Ok(Buffer {
                 buf,
