@@ -5,9 +5,14 @@
 //! - KV: the target layer inputs of [4, 12, 20, 28, 36] → `fc` → `enc.output_norm` → per layer
 //!   `K = rope(k_norm(attn_k · g))`, `V = attn_v · g`, written at the committed token's position;
 //! - block: anchor at `pos0` + 14 × mask (248076) through 5 plain transformer layers,
-//!   non-causal within the block, rope 128 of 256 dims (base 1e7), kq_scale 1/16;
-//! - logits: the target LM head per column + the Markov bias chain (greedy, `sample_from_anchor`
-//!   → slot 0 is the bonus anchor, unbiased); confidence head on `[hidden_i ; markov_i]`.
+//!   non-causal within the block, kq_scale 1/16;
+//! - rope: llama.cpp classifies the drafter as MROPE (`dflash.rope.dimension_sections = [128,0,0,0]`,
+//!   degenerate M-RoPE for the target), but with no `rope.dimension_count` key `n_rot` = head dim
+//!   (256) and every section below `sections[0]` reads the temporal position — i.e. plain full-head
+//!   NEOX rope: pairs (m, m + rope_dim/2), theta_m = pos·base^(−2m/rope_dim), base 1e7;
+//! - logits: the target LM head per column + the Markov bias chain (greedy). `sample_from_anchor`
+//!   → `i_draft_beg = 0`: **every** slot (incl. the anchor's bonus slot 0) gets the Markov bias,
+//!   `prev` starts at the anchor token; confidence head on `[hidden_i ; markov_i]`.
 
 use super::ops;
 use super::ops::Act;
@@ -18,7 +23,6 @@ pub const BLOCK: usize = 15; // anchor + 14 masked
 pub const N_KV: usize = 2;
 pub const HEAD: usize = 256;
 pub const N_Q: usize = 8;
-pub const N_ROT: usize = 128;
 pub const TAPS: [usize; 5] = [4, 12, 20, 28, 36];
 
 /// One drafter layer (dense, silu, no MoE).
@@ -41,6 +45,9 @@ pub struct DsparkWeights {
     pub mask: u32,
     pub eps: f32,
     pub rope_base: f32,
+    /// Rotated dims of the head NEOX rope: `rope.dimension_count` if present, else the head dim
+    /// (llama.cpp `n_rot_full`). The MROPE sections of this GGUF only pick the position coordinate.
+    pub rope_dim: usize,
     pub fc: View, // 10240 × 2048
     pub enc_n: View,
     pub out_n: View,
@@ -102,6 +109,10 @@ impl DsparkWeights {
             mask: model.kv_u64("tokenizer.ggml.mask_token_id")? as u32,
             eps: model.kv_f64("dflash.attention.layer_norm_rms_epsilon")? as f32,
             rope_base: model.kv_f64("dflash.rope.freq_base")? as f32,
+            rope_dim: model
+                .kv("dflash.rope.dimension_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(model.kv_u64("dflash.attention.key_length")? as u64) as usize,
             fc: get("fc.weight")?,
             enc_n: get("enc.output_norm.weight")?,
             out_n: get("output_norm.weight")?,
@@ -143,7 +154,7 @@ impl<'a> Dspark<'a> {
         assert_eq!(feats.len(), 5 * 2048);
         let g0 = self.mm(&self.w.fc, feats);
         let g = ops::rms_norm(&g0, Some(&self.vecf(&self.w.enc_n)), self.w.eps);
-        let rc = ops::rope_cache(pos as f32, N_ROT, self.w.rope_base);
+        let rc = ops::rope_cache(pos as f32, self.w.rope_dim, self.w.rope_base);
         for (il, l) in self.w.layers.iter().enumerate() {
             if st.kv.len() <= il {
                 st.kv.resize(self.w.layers.len(), Vec::new());
@@ -187,7 +198,7 @@ impl<'a> Dspark<'a> {
         let mut x: Vec<Vec<f32>> = vec![mask; BLOCK];
         x[0] = emb;
         let rcs: Vec<Vec<(f32, f32)>> = (0..BLOCK as u64)
-            .map(|i| ops::rope_cache((pos0 + i) as f32, N_ROT, w.rope_base))
+            .map(|i| ops::rope_cache((pos0 + i) as f32, w.rope_dim, w.rope_base))
             .collect();
 
         // per layer: q/k/v with norms + rope for the block, then attention over ctx + block
@@ -303,22 +314,21 @@ impl<'a> Dspark<'a> {
             r0 += n;
         }
 
-        // markov chain (greedy) + confidence
+        // markov chain (greedy) + confidence; `sample_from_anchor` → slot 0 (the anchor's bonus)
+        // is biased too, `prev` starts at the anchor (llama.cpp i_draft_beg = 0)
         let mut proposals = vec![0u32; BLOCK];
         let mut conf = vec![0f32; BLOCK];
         let mut prev = anchor as u64;
         for i in 0..BLOCK {
             let m = w.w1.dequant_rows(&w.model, prev, 1); // 256
             let col = &mut base[i * n_vocab..(i + 1) * n_vocab];
-            if i > 0 {
-                // bias = w2 · m: w2 rows (vocab) × 256
-                for (v, bv) in col.iter_mut().enumerate() {
-                    let mut acc = 0f32;
-                    for (r, &mr) in m.iter().enumerate() {
-                        acc += w.w2[v * R + r] * mr;
-                    }
-                    *bv += acc;
+            // bias = w2 · m: w2 rows (vocab) × 256
+            for (v, bv) in col.iter_mut().enumerate() {
+                let mut acc = 0f32;
+                for (r, &mr) in m.iter().enumerate() {
+                    acc += w.w2[v * R + r] * mr;
                 }
+                *bv += acc;
             }
             let best = col
                 .iter()

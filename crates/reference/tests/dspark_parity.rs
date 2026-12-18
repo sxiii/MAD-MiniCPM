@@ -104,7 +104,7 @@ fn dspark_block_parity() {
     eprintln!("\nl_out rel-L2 per layer:");
     let mut first_bad = None;
     for il in 0..5 {
-        let (n0, n1, lg) = read_dump(&dump.join(format!("r0/block/l_out#{il}.bin")));
+        let (n0, n1, lg) = read_dump(&dump.join(format!("r0/block/l_out-{il}#0.bin")));
         assert_eq!((n0, n1), (2048, 15));
         let mut mine = vec![0f32; 2048 * 15];
         for c in 0..15 {
