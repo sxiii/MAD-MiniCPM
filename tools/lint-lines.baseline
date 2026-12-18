@@ -1,7 +1,7 @@
 445 crates/benchrun/src/bin/bench-endpoint/main.rs
 408 crates/engine/src/decode/prefill/layout.rs
-1179 crates/engine/src/minicpm_dspark.rs
-1500 crates/engine/src/minicpm.rs
+1162 crates/engine/src/minicpm_dspark.rs
+1491 crates/engine/src/minicpm.rs
 468 crates/engine/src/spec/images.rs
 413 crates/engine/src/spec/machine.rs
 956 crates/engine/src/vit47.rs

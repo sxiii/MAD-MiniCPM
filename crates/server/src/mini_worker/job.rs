@@ -134,7 +134,7 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
     };
     let cache_n = match resume.as_ref() {
         Some(r) => {
-            let b = gpu_stop!(shop.cache.restore(&mut shop.driver, r), sink);
+            let b = gpu_stop!(shop.cache.restore(shop.g, &mut shop.driver, r), sink);
             // the cold run drew one uniform per prompt step and seeded the penalty history with
             // every prompt token; skip the same draws so both streams stay aligned
             for _ in 0..b {
@@ -215,7 +215,7 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
     // the prompt boundary slot (text-only): the GDN states of the whole prompt, pending until the
     // generation's slot commits the cache (a request that fails from here leaves the old cache)
     if req.images.is_empty() {
-        gpu_stop!(shop.cache.save_a(&shop.driver, cell), sink);
+        gpu_stop!(shop.cache.save_a(shop.g, &shop.driver, cell), sink);
     }
     // the generation: the last prompt step's sample is the first generated token
     let mut track = req.think_budget.clone().map(Track::new);
@@ -296,7 +296,7 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
             cached.truncate(cell as usize);
         }
         if cached.len() == cell as usize {
-            gpu_stop!(shop.cache.save_b(&shop.driver, &cached, cell), sink);
+            gpu_stop!(shop.cache.save_b(shop.g, &shop.driver, &cached, cell), sink);
         }
     }
     let (drafted, accepted) = shop.driver.draft_counts();

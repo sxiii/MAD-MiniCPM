@@ -1338,71 +1338,62 @@ impl<'g, 'm> MiniCpmDecoder<'g, 'm> {
     /// Target KV bytes of one cell of one attention layer (f16 `[2][256]` per plane).
     pub const KV_CELL: u64 = 2 * 2 * 256 * 2;
 
-    /// Copies the GDN states of all layers into `out` (the worker's slot-A buffer). The caller
-    /// must be at a committed boundary: no window column left open or pending.
-    pub fn save_gdn(&self, out: &mut [u8]) -> Result<()> {
+    /// Records the GDN state download into the host staging buffer `dst` (the worker's persistent
+    /// slot-A buffer). One recorded pass per snapshot — no per-call temp allocation, which is what
+    /// [`Gpu::download`] would do. The caller must be at a committed boundary: no window column
+    /// left open or pending.
+    pub fn save_gdn_rec(&self, r: &mut Recorder<'_>, dst: &Buffer) {
         assert!(
             self.commit == 0 && self.awaiting == 0,
             "save at a committed boundary"
         );
-        let n = Self::gdn_snapshot_bytes() as usize;
-        assert_eq!(out.len(), n, "gdn snapshot buffer");
-        self.gpu
-            .download(&self.arena.buffer, self.states - self.base(), out)
+        let n = Self::gdn_snapshot_bytes();
+        dst.check("gdn snapshot", 0, n);
+        r.copy(&self.arena.buffer, self.states - self.base(), dst, 0, n);
     }
 
-    /// Copies the KV cells `0..len` of every attention layer into `out`, packed per layer
-    /// (`len * KV_CELL` bytes each). Same committed-boundary requirement as [`Self::save_gdn`].
-    pub fn save_kv(&self, out: &mut [u8], len: u32) -> Result<()> {
+    /// Records the KV cells `0..len` of every attention layer into `dst`, packed per layer
+    /// (`len * KV_CELL` bytes each). Same committed-boundary requirement as [`Self::save_gdn_rec`].
+    pub fn save_kv_rec(&self, r: &mut Recorder<'_>, dst: &Buffer, len: u32) {
         assert!(
             self.commit == 0 && self.awaiting == 0 && len <= self.ctx,
             "save {len} cells at a committed boundary within the context"
         );
         let per = len as u64 * Self::KV_CELL;
-        assert_eq!(out.len() as u64, Self::n_attn() as u64 * per, "kv snapshot buffer");
+        dst.check("kv snapshot", 0, Self::n_attn() as u64 * per);
         let buf = &self.arena.buffer;
         for i in 0..Self::n_attn() {
             let src = self.kv - self.base() + i as u64 * self.ctx as u64 * Self::KV_CELL;
-            self.gpu
-                .download(buf, src, &mut out[i as usize * per as usize..][..per as usize])?;
+            r.copy(buf, src, dst, i as u64 * per, per);
         }
-        Ok(())
     }
 
-    /// Restores the state from a [`Self::save_gdn`] buffer plus a [`Self::save_kv`] blob: the KV
-    /// blob is packed at `packed` cells per layer (a later boundary's blob serves an earlier
-    /// restore), `len <= packed` cells come back. The sequence restarts at cell `len`; the
-    /// M-RoPE table must already hold the text identity (text-only caches — images change it).
-    pub fn restore_state(&mut self, gdn: &[u8], kv: &[u8], packed: u32, len: u32) -> Result<()> {
+    /// Records the restore from a [`Self::save_gdn_rec`] buffer plus a [`Self::save_kv_rec`] blob:
+    /// the KV blob is packed at `packed` cells per layer (a later boundary's blob serves an
+    /// earlier restore), `len <= packed` cells come back. The sequence restarts at cell `len`;
+    /// the M-RoPE table must already hold the text identity (text-only caches — images change it).
+    pub fn restore_rec(
+        &mut self,
+        r: &mut Recorder<'_>,
+        gdn: &Buffer,
+        kv: &Buffer,
+        packed: u32,
+        len: u32,
+    ) {
         assert!(len <= self.ctx && packed <= self.ctx && len <= packed, "restore bounds");
-        self.upload(self.states - self.base(), gdn)?;
         let per = len as u64 * Self::KV_CELL;
         let packed_per = packed as u64 * Self::KV_CELL;
+        let gdn_n = Self::gdn_snapshot_bytes();
+        gdn.check("gdn snapshot", 0, gdn_n);
+        kv.check("kv snapshot", 0, Self::n_attn() as u64 * packed_per);
+        let buf = &self.arena.buffer;
+        r.copy(gdn, 0, buf, self.states - self.base(), gdn_n);
         for i in 0..Self::n_attn() {
-            let src = &kv[i as usize * packed_per as usize..][..per as usize];
             let dst = self.kv - self.base() + i as u64 * self.ctx as u64 * Self::KV_CELL;
-            self.upload(dst, src)?;
+            r.copy(kv, i as u64 * packed_per, buf, dst, per);
         }
         self.commit = 0;
         self.awaiting = 0;
-        Ok(())
-    }
-
-    /// Host→device copy through a fresh host buffer — the mirror of [`Gpu::download`], which the
-    /// gpu crate offers only one way (the upload path there needs a [`gpu::Staging`]).
-    fn upload(&self, offset: u64, data: &[u8]) -> Result<()> {
-        let buf = &self.arena.buffer;
-        buf.check("upload", offset, data.len() as u64);
-        let st = self.gpu.buffer(Heap::Host, data.len() as u64)?;
-        // SAFETY: the buffer is fresh and host-visible; nothing else touches it here
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), st.mapped().unwrap(), data.len());
-        }
-        let r = self
-            .gpu
-            .once(|r| r.copy(&st, 0, buf, offset, data.len() as u64));
-        self.gpu.free(st);
-        r
     }
 
     /// The DSpark feature taps of the last window: `[cols][5][2048]` f32 at this device address

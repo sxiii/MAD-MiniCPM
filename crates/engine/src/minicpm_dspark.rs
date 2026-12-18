@@ -926,60 +926,43 @@ impl<'g> DsparkDrafter<'g> {
         NL as u64 * len as u64 * Self::DKV_CELL * 2
     }
 
-    /// Copies the injected K/V cells `0..len` into `out` (k plane first, then v).
-    pub fn save_kv(&self, out: &mut [u8], len: u32) -> Result<()> {
+    /// Records the injected K/V cells `0..len` into `dst` (k plane first, then v), one recorded
+    /// pass — no per-call temp allocation.
+    pub fn save_kv_rec(&self, r: &mut Recorder<'_>, dst: &Buffer, len: u32) {
         assert!(len <= self.ctx, "drafter snapshot within the context");
         let per = len as u64 * Self::DKV_CELL;
-        assert_eq!(
-            out.len() as u64,
-            NL as u64 * per * 2,
-            "dkv snapshot buffer"
-        );
+        dst.check("dkv snapshot", 0, NL as u64 * per * 2);
         let buf = &self.arena.buffer;
-        let half = NL as usize * per as usize;
-        for (plane, base) in [(self.kc, 0usize), (self.vc, half)] {
-            for il in 0..NL as usize {
-                let src =
-                    base_addr(buf, plane) + il as u64 * self.ctx as u64 * Self::DKV_CELL;
-                self.gpu
-                    .download(buf, src, &mut out[base + il * per as usize..][..per as usize])?;
+        let half = NL as u64 * per;
+        for (plane, base) in [(self.kc, 0u64), (self.vc, half)] {
+            for il in 0..NL as u64 {
+                let src = base_addr(buf, plane) + il * self.ctx as u64 * Self::DKV_CELL;
+                r.copy(buf, src, dst, base + il * per, per);
             }
         }
-        Ok(())
     }
 
-    /// Restores the injected K/V cells `0..len` from a [`Self::save_kv`] blob (packed at `packed`
-    /// cells per layer, `len <= packed`).
-    pub fn restore_kv(&self, inp: &[u8], packed: u32, len: u32) -> Result<()> {
+    /// Records the restore of the injected K/V cells `0..len` from a [`Self::save_kv_rec`] blob
+    /// (packed at `packed` cells per layer, `len <= packed`).
+    pub fn restore_kv_rec(
+        &self,
+        r: &mut Recorder<'_>,
+        inp: &Buffer,
+        packed: u32,
+        len: u32,
+    ) {
         assert!(len <= self.ctx && packed <= self.ctx && len <= packed, "drafter restore bounds");
         let buf = &self.arena.buffer;
         let per = len as u64 * Self::DKV_CELL;
         let packed_per = packed as u64 * Self::DKV_CELL;
-        let half = NL as usize * per as usize;
-        for (plane, base) in [(self.kc, 0usize), (self.vc, half)] {
-            for il in 0..NL as usize {
-                let src = &inp[base + il * packed_per as usize..][..per as usize];
-                let dst = base_addr(buf, plane) + il as u64 * self.ctx as u64 * Self::DKV_CELL;
-                self.upload(dst, src)?;
+        let half = NL as u64 * per;
+        inp.check("dkv snapshot", 0, NL as u64 * packed_per * 2);
+        for (plane, base) in [(self.kc, 0u64), (self.vc, half)] {
+            for il in 0..NL as u64 {
+                let dst = base_addr(buf, plane) + il * self.ctx as u64 * Self::DKV_CELL;
+                r.copy(inp, base + il * packed_per, buf, dst, per);
             }
         }
-        Ok(())
-    }
-
-    /// Host→device copy through a fresh host buffer (the mirror of [`Gpu::download`]).
-    fn upload(&self, offset: u64, data: &[u8]) -> Result<()> {
-        let buf = &self.arena.buffer;
-        buf.check("upload", offset, data.len() as u64);
-        let st = self.gpu.buffer(Heap::Host, data.len() as u64)?;
-        // SAFETY: the buffer is fresh and host-visible; nothing else touches it here
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), st.mapped().unwrap(), data.len());
-        }
-        let r = self
-            .gpu
-            .once(|r| r.copy(&st, 0, buf, offset, data.len() as u64));
-        self.gpu.free(st);
-        r
     }
 
     /// Dequantises the anchor's and the mask's embedding rows into the emb buffer (the host side

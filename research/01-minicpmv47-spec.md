@@ -844,10 +844,12 @@ decoder/drafter arenas at fixed addresses, so a snapshot is a download and a res
 `Recorder::copy` / `Gpu::download`, no kernel change. The M-RoPE table is the text identity for
 text-only sequences, so a text-only restore needs no position fixup.
 
-**The engine side** (`MiniCpmDecoder::save_gdn` / `save_kv` / `restore_state`,
-`DsparkDrafter::save_kv` / `restore_kv`): copy the committed state (asserting `commit == 0 &&
-awaiting == 0` — a fully committed boundary) into host vectors; restore copies back and resets the
-commit counters. The KV blobs are packed per layer at the boundary they were saved at, so a later
+**The engine side** (`MiniCpmDecoder::save_gdn_rec` / `save_kv_rec` / `restore_rec`,
+`DsparkDrafter::save_kv_rec` / `restore_kv_rec`): record the copies (asserting `commit == 0 &&
+awaiting == 0` — a fully committed boundary) between the arena and the cache's *persistent* host
+staging buffers; restore resets the commit counters. The worker submits them through `Gpu::once` —
+one recorded pass per snapshot (a restore is 21 copies in one submission), no per-call temp
+buffers. The KV blobs are packed per layer at the boundary they were saved at, so a later
 boundary's blob serves an earlier restore (`packed >= len`).
 
 **The worker side** (`mini_worker/cache.rs`, one conversation at a time): two snapshot boundaries
@@ -873,7 +875,13 @@ prefix of the next request: measured lcp = 26 = the whole cached conversation (p
 the previous prompt) still fits when the reply re-tokenises differently, so the hit is robust.
 `tools/bench-minicpm.py` multiturn now feeds the reply back accordingly.
 
-**Expected on-card:** multiturn `cache_n` > 0 from turn 2, ttft dropping to the restore cost
-(~90 MiB of GTT copies, a few ms) plus the new suffix's prefill; text/canvas/concurrent modes
-unchanged (cold — the first request of each prompt finds nothing, and a repeated prompt's
-boundary equals its length, which the resume rule refuses).
+**First on-card run** (2026-12-18): `cache_n` = [0, 91, 190, 214] — slot B hits from turn 2,
+`prompt_n` down to 24; text mode bit-identical to the baseline (cold path untouched). But the
+first implementation snapshotted through `Gpu::download`/`upload`, which allocate a temp host
+buffer per call: text ttft +28 ms (the 63 MiB slot-A save before the first token), multiturn ttft
+stuck at ~146 ms (21 temp allocations per restore). The fix is the persistent staging buffers
+above: one GTT allocation per snapshot kind for the whole conversation, the engine records into
+them and the worker submits one pass.
+
+**Expected on-card:** text ttft back to the baseline (~80 ms), multiturn ttft at the restore cost
+(~90 MiB of GTT copies, a few ms) plus the new suffix's prefill; `cache_n` unchanged.

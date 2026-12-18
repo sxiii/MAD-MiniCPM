@@ -90,42 +90,50 @@ impl<'g, 'm> Driver<'g, 'm> {
         }
     }
 
-    /// Copies the GDN states into `out` (the slot-A snapshot; the KV comes with the slot B).
-    pub(super) fn save_gdn(&self, out: &mut [u8]) -> gpu::Result<()> {
+    /// Records the GDN state download into the host staging buffer `dst` (the slot-A snapshot;
+    /// the KV comes with the slot B).
+    pub(super) fn save_gdn_rec(&self, r: &mut gpu::Recorder<'_>, dst: &gpu::Buffer) {
         match self {
-            Driver::Spec(s) => s.dec.save_gdn(out),
-            Driver::Plain(d) => d.save_gdn(out),
+            Driver::Spec(s) => s.dec.save_gdn_rec(r, dst),
+            Driver::Plain(d) => d.save_gdn_rec(r, dst),
         }
     }
 
-    /// Copies the target KV cells `0..len` into `kv` and, in spec mode, the drafter's injected
-    /// K/V into `dkv` (empty in plain mode); the slot-B snapshot.
-    pub(super) fn save_kv(&self, kv: &mut [u8], dkv: &mut [u8], len: u32) -> gpu::Result<()> {
+    /// Records the target KV cells `0..len` into `kv` and, in spec mode, the drafter's injected
+    /// K/V into `dkv` (untouched in plain mode); the slot-B snapshot.
+    pub(super) fn save_kv_rec(
+        &self,
+        r: &mut gpu::Recorder<'_>,
+        kv: &gpu::Buffer,
+        dkv: &gpu::Buffer,
+        len: u32,
+    ) {
         match self {
             Driver::Spec(s) => {
-                s.dec.save_kv(kv, len)?;
-                s.drafter.save_kv(dkv, len)
+                s.dec.save_kv_rec(r, kv, len);
+                s.drafter.save_kv_rec(r, dkv, len);
             }
-            Driver::Plain(d) => d.save_kv(kv, len),
+            Driver::Plain(d) => d.save_kv_rec(r, kv, len),
         }
     }
 
-    /// Restores the state from the slot buffers: `gdn` from the chosen slot, `kv`/`dkv` from the
-    /// shared blobs (packed at `packed` cells per layer), the sequence restarting at cell `len`.
-    pub(super) fn restore(
+    /// Records the restore from the snapshot buffers: `gdn` from the chosen slot, `kv`/`dkv` from
+    /// the shared blobs (packed at `packed` cells per layer), the sequence restarting at cell `len`.
+    pub(super) fn restore_rec(
         &mut self,
-        gdn: &[u8],
-        kv: &[u8],
-        dkv: &[u8],
+        r: &mut gpu::Recorder<'_>,
+        gdn: &gpu::Buffer,
+        kv: &gpu::Buffer,
+        dkv: &gpu::Buffer,
         packed: u32,
         len: u32,
-    ) -> gpu::Result<()> {
+    ) {
         match self {
             Driver::Spec(s) => {
-                s.dec.restore_state(gdn, kv, packed, len)?;
-                s.drafter.restore_kv(dkv, packed, len)
+                s.dec.restore_rec(r, gdn, kv, packed, len);
+                s.drafter.restore_kv_rec(r, dkv, packed, len);
             }
-            Driver::Plain(d) => d.restore_state(gdn, kv, packed, len),
+            Driver::Plain(d) => d.restore_rec(r, gdn, kv, packed, len),
         }
     }
 
