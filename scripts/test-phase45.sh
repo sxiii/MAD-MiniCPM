@@ -127,12 +127,14 @@ sync
 
 # KNOWN BUG: draft_run page-faults on the card (READ at 0x30c000, deterministic) and the
 # ring reset takes the desktop session down with it. Kept LAST so it never blocks the rest;
-# skip entirely with SKIP_DSPARK=1 until the OOB read is fixed.
+# skip entirely with SKIP_DSPARK=1 if it misbehaves.
 if [ "${SKIP_DSPARK:-0}" != 1 ]; then
-    step "GPU: DSpark drafter parity (KNOWN to fault — runs last for a reason)"
+    step "GPU: DSpark drafter parity"
     # DSPARK_BISECT=1 runs the draft as four separate command buffers (layers / head / markov /
     # conf) — identical results, but the last "bisect:" line before the fault names the stage.
     # AMD_ENGINE_TRACE=1 additionally logs every dispatch and buffer VA to the same log.
+    # The bisect markers append to their file, so start from an empty one.
+    : > "$DUMPS/logs/dspark-bisect.log"; sync
     AMD_ENGINE_TRACE=1 DSPARK_BISECT=1 DSPARK_BISECT_LOG="$DUMPS/logs/dspark-bisect.log" \
         cargo test -p engine --release --test minicpm_dspark -- --ignored --nocapture --test-threads=1 \
         2>&1 | tee "$DUMPS/logs/dspark-trace.log" | tail -25
