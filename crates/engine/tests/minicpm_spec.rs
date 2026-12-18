@@ -80,6 +80,7 @@ fn minicpm_win_parity() {
         out = dec.step(id, i as u32, &prm).unwrap();
     }
     assert_eq!(out.token, plain[0], "prompt replay differs");
+    pos = ids.len() as u32; // the generation loop left `pos` 16 past the prompt
     let mut taken: Vec<u32> = Vec::new();
     let mut src = 0usize; // index into `plain` of the window's column 0 (the open token)
     // accept pattern per window: full, partial 2, empty, full, partial 1, partial 3
