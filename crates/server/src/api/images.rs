@@ -17,9 +17,15 @@ use vision::{IMAGE_PAD, prep};
 /// 192 MiB of normalized RGB32 pixels at 32 x 32 per embedding.
 const MAX_IMAGE_CELLS: u32 = 16384;
 
+/// Which tower the mmproj describes: the qwen3vl single grid, or the MiniCPM-V 4.7 canvas.
+pub enum VisionTower {
+    Grid(vision::Config),
+    Canvas(vision::minicpmv::Config47),
+}
+
 /// What the API side needs of the vision tower: its geometry and the token limits per image.
 pub struct VisionApi {
-    pub cfg: vision::Config,
+    pub tower: VisionTower,
     pub min_tokens: u32,
     pub max_tokens: u32,
     /// Fit oversize grids within the configured maximum before checking tower capacity.
@@ -27,6 +33,7 @@ pub struct VisionApi {
     /// The largest image the tower is built for, in embeddings. Above `max_tokens`: an image below
     /// `min_tokens` is scaled up with both sides rounded up to whole cells, which can pass `max_tokens`
     /// (1000 × 620 at 1024 / 1024 gives 41 × 26 = 1066; a long strip far more), as in llama.cpp.
+    /// For a canvas: the largest chunk, suffix rows included.
     pub cap: u32,
 }
 
@@ -117,10 +124,18 @@ fn load(v: &VisionApi, part: &Value, budget: &mut Budget) -> Result<(ImagePixels
         None => url,
     };
     let bytes = base64(data).ok_or_else(|| ApiError::bad("the image is not valid base64"))?;
+    let (w, h) = pixels::decoder(&bytes)
+        .map_err(ApiError::bad)?
+        .dimensions();
+    if let VisionTower::Canvas(cfg) = &v.tower {
+        return load_canvas(v, cfg, w as usize, h as usize, bytes, budget);
+    }
     let decoder = pixels::decoder(&bytes).map_err(ApiError::bad)?;
-    let (w, h) = decoder.dimensions();
+    let VisionTower::Grid(cfg) = &v.tower else {
+        unreachable!("the canvas returned above")
+    };
     // Bound the resize and the accumulated inputs before decoding or allocating pixels.
-    let align = v.cfg.align() as u32;
+    let align = cfg.align() as u32;
     let (wo, ho) = if v.strict_max {
         prep::capped_target_size(w, h, align, v.min_tokens, v.max_tokens).ok_or_else(|| {
             ApiError::bad(format!(
@@ -141,18 +156,66 @@ fn load(v: &VisionApi, part: &Value, budget: &mut Budget) -> Result<(ImagePixels
     }
     let ready = budget.reserve(cells as u32)?;
     let grid = vision::Grid { nx, ny };
-    let px = pixels::preprocess(&v.cfg, decoder, grid).map_err(ApiError::bad)?;
+    let px = pixels::preprocess(cfg, decoder, grid).map_err(ApiError::bad)?;
     let id = content_id(&px);
     let input = if ready {
         ImagePixels::Ready(px)
     } else {
         ImagePixels::Encoded {
             grid,
-            cfg: v.cfg.clone(),
+            cfg: cfg.clone(),
             bytes,
         }
     };
     Ok((input, id))
+}
+
+/// MiniCPM-V 4.7: the slice plan decides the sizes; the original bytes go with the plan and the
+/// tiles are rebuilt on a cache miss ([`crate::worker::ImagePixels::get_tiles`]).
+fn load_canvas(
+    v: &VisionApi,
+    cfg: &vision::minicpmv::Config47,
+    w: usize,
+    h: usize,
+    bytes: Vec<u8>,
+    budget: &mut Budget,
+) -> Result<(ImagePixels, u64), ApiError> {
+    use vision::minicpmv::{slice_plan, Size};
+    let plan = slice_plan(cfg, Size { w, h });
+    // every tile must fit the tower
+    let patch = |s: Size| (s.w / cfg.patch) * (s.h / cfg.patch);
+    let tiles = std::iter::once(plan.overview)
+        .chain(plan.slices.iter().map(|s| Size { w: s.w, h: s.h }))
+        .collect::<Vec<_>>();
+    if let Some(big) = tiles
+        .iter()
+        .map(|&s| patch(s))
+        .max_by(|a, b| a.cmp(b))
+        .filter(|&p| p as u32 > crate::worker::MAX_TILE_PATCHES)
+    {
+        return Err(ApiError::bad(format!(
+            "the image ({w} x {h}) slices into a tile of {big} patches, more than the {} this server takes per tile",
+            crate::worker::MAX_TILE_PATCHES
+        )));
+    }
+    let cells = plan.prompt_cells(cfg) as u32;
+    if cells > v.cap {
+        return Err(ApiError::bad(format!(
+            "the image ({w} x {h}) becomes a canvas of {cells} embeddings, more than the {} this server takes per image",
+            v.cap
+        )));
+    }
+    budget.reserve(cells)?;
+    // the content id: the encoded bytes and the size — stable, and no decode needed here
+    let id = engine::minicpmv_img::content_id(w, h, &bytes);
+    Ok((
+        ImagePixels::Canvas {
+            plan,
+            cfg: cfg.clone(),
+            bytes,
+        },
+        id,
+    ))
 }
 
 /// Checks the content parts of `msgs` and returns the images in the order the template renders them
@@ -291,22 +354,46 @@ pub(super) fn expand(
     }
     let extra: usize = images
         .iter()
-        .map(|(px, _)| px.grid().tokens() as usize - 1)
+        .map(|(px, _)| match px {
+            // a canvas chunk: its cells plus the <|vision_start|>/</|vision_end|> pair
+            ImagePixels::Canvas { plan, cfg, .. } => plan.prompt_cells(cfg) + 1,
+            _ => px.grid().tokens() as usize - 1,
+        })
         .sum();
     let mut out = Vec::with_capacity(ids.len() + extra);
     let mut inputs = Vec::with_capacity(images.len());
     let mut images = images.into_iter();
     let mut template = template.iter();
+    // what earlier canvases saved between their cells and positions
+    let mut slack = 0usize;
     for t in ids {
         if t == IMAGE_PAD && *template.next().unwrap() {
             let (px, id) = images.next().unwrap();
             let n = px.grid().tokens() as usize;
+            let is_canvas = matches!(px, ImagePixels::Canvas { .. });
+            let canvas_pos = if let ImagePixels::Canvas { plan, cfg, .. } = &px {
+                // the first cell sits after the <|vision_start|>, which shares the origin
+                let pos_0 = (out.len() + 1 - slack) as u32;
+                let (p, n_pos) = vision::minicpmv::canvas_pos(plan, cfg, pos_0);
+                slack += n - n_pos as usize;
+                Some(p)
+            } else {
+                None
+            };
+            if is_canvas {
+                out.push(vision::VISION_START);
+            }
+            let at = out.len();
             inputs.push(ImageInput {
-                at: out.len(),
+                at,
                 id,
                 px,
+                canvas_pos,
             });
             out.resize(out.len() + n, IMAGE_PAD);
+            if is_canvas {
+                out.push(vision::VISION_END);
+            }
         } else {
             out.push(t);
         }
@@ -352,5 +439,52 @@ mod tests {
         );
         let tools = serde_json::json!([{"function": {"description": PAD}}]);
         assert!(Shield::of(&plain, Some(&tools)).is_some());
+    }
+
+    /// A canvas image: ird around the cells, the chunk's positions from the first
+    /// cell's position, and a virtual grid whose token count is the prompt's cells.
+    #[test]
+    fn canvas_expand_wraps_and_positions() {
+        use vision::minicpmv::{slice_plan, Config47, Size};
+        let cfg = Config47 {
+            patch: 14,
+            image_size: 448,
+            width: 1152,
+            ff: 4304,
+            layers: 27,
+            heads: 16,
+            head_dim: 72,
+            proj: 2048,
+            scale_factor: 4,
+            max_slice: 9,
+            insert_lid: 6,
+            eps: 1e-6,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+        };
+        let plan = slice_plan(&cfg, Size { w: 448, h: 448 });
+        let px = ImagePixels::Canvas {
+            plan,
+            cfg: cfg.clone(),
+            bytes: vec![1, 2, 3],
+        };
+        let (out, inputs) = expand(vec![1u32, IMAGE_PAD, 2], vec![(px, 42)], &[true]).unwrap();
+        // [1, ird, 8×8 cells + the </image> row, /ird, 2]
+        assert_eq!(out, {
+            let mut v = vec![1, vision::VISION_START];
+            v.extend(std::iter::repeat_n(IMAGE_PAD, 65));
+            v.extend([vision::VISION_END, 2]);
+            v
+        });
+        let im = &inputs[0];
+        assert_eq!(im.at, 2); // the first cell, after the ird
+        assert_eq!(im.id, 42);
+        assert_eq!(im.px.grid().tokens(), 65);
+        // pos_0 = 2: the ird at 1 shares the origin; 8×8 cells then the </image> row
+        let pos = im.canvas_pos.as_ref().unwrap();
+        assert_eq!(pos[0], [2, 1, 1]);
+        assert_eq!(pos[8], [2, 2, 1]);
+        assert_eq!(pos[63], [2, 8, 8]);
+        assert_eq!(pos[64], [3; 3]);
     }
 }

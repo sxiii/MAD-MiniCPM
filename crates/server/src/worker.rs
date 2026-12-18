@@ -4,7 +4,7 @@
 //! compatible jobs can run together. Tests use a scripted worker on the same channel.
 
 pub(crate) mod pixels;
-pub use pixels::ImagePixels;
+pub use pixels::{ImagePixels, MAX_TILE_PATCHES};
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -53,6 +53,10 @@ pub struct ImageInput {
     pub at: usize,
     pub id: u64,
     pub px: ImagePixels,
+    /// MiniCPM-V canvas only: the chunk's absolute M-RoPE positions, computed when the
+    /// prompt was laid out (the first cell's position was `at` minus the earlier
+    /// canvases' slack); `None` for the grid path.
+    pub canvas_pos: Option<Vec<[u32; 3]>>,
 }
 
 pub struct GenRequest {

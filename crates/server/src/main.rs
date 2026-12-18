@@ -315,8 +315,17 @@ fn main() {
     app.stream_whole = flag("--stream-whole");
     if let Some(v) = &opt.vision {
         let m = model::gguf::Model::open(&v.mmproj).unwrap_or_else(|e| die(e.to_string()));
+        // the mmproj names its tower: qwen3vl's single grid, or MiniCPM-V 4.7's canvas
+        let tower = match (
+            vision::Config::from_gguf(&m),
+            vision::minicpmv::Config47::from_gguf(&m),
+        ) {
+            (_, Ok(cfg)) => server::api::VisionTower::Canvas(cfg),
+            (Ok(cfg), Err(_)) => server::api::VisionTower::Grid(cfg),
+            (Err(e), Err(_)) => die(e.to_string()),
+        };
         app.vision = Some(server::api::VisionApi {
-            cfg: vision::Config::from_gguf(&m).unwrap_or_else(|e| die(e.to_string())),
+            tower,
             min_tokens: images.min,
             max_tokens: images.max,
             strict_max: images.strict_max,

@@ -27,9 +27,20 @@ const CACHE_BYTES: usize = 512 << 20;
 pub type Rows = Arc<Vec<f32>>;
 
 pub struct Tower {
-    vit: Vit,
+    kind: TowerKind,
     /// (content id, rows), least recently used first.
     cache: Vec<(u64, Rows)>,
+}
+
+/// Which tower the mmproj describes (its `clip.projector_type`).
+enum TowerKind {
+    /// Qwen3-VL: one resized grid per image, encoded through the decoder's prefill scratch.
+    Grid(Vit),
+    /// MiniCPM-V 4.7: a canvas chunk — every tile through the SoViT tower, suffix rows between.
+    Canvas {
+        vit: engine::vit47::Vit47,
+        sep: Vec<Vec<f32>>,
+    },
 }
 
 impl Tower {
@@ -39,6 +50,22 @@ impl Tower {
         let m = model::gguf::Model::open(&opt.mmproj).map_err(|e| {
             Failure::Unavailable(format!("cannot open {}: {e}", opt.mmproj.display()))
         })?;
+        if let Ok(cfg) = vision::minicpmv::Config47::from_gguf(&m) {
+            let vit = engine::vit47::Vit47::new(g, &m, crate::worker::MAX_TILE_PATCHES)
+                .map_err(|e| Failure::Unavailable(format!("cannot load the SoViT tower: {e}")))?;
+            let sep = engine::minicpmv_img::Sep::load(&m, cfg.proj).rows().to_vec();
+            let (wb, _) = vit.device_bytes();
+            eprintln!(
+                "engine: MiniCPM-V SoViT tower loaded in {:.2} s ({} MiB of device weights, {:?} cfg)",
+                t.elapsed().as_secs_f64(),
+                wb >> 20,
+                cfg
+            );
+            return Ok(Tower {
+                kind: TowerKind::Canvas { vit, sep },
+                cache: Vec::new(),
+            });
+        }
         let mut vit = Vit::with_scratch(g, &m, opt.max_tokens, Home::Stream, false)
             .map_err(|e| Failure::Unavailable(format!("cannot load the vision tower: {e}")))?;
         let have = dec.prefill_scratch().map_or(0, |b| b.size);
@@ -71,7 +98,7 @@ impl Tower {
             have >> 20
         );
         Ok(Tower {
-            vit,
+            kind: TowerKind::Grid(vit),
             cache: Vec::new(),
         })
     }
@@ -90,19 +117,40 @@ impl Tower {
     ) -> Result<(Vec<Rows>, usize, f64), Failure> {
         let t = Instant::now();
         let (out, encoded) = cached_rows(&mut self.cache, images, cache_prompt, |im| {
-            let px = im.px.get().map_err(Failure::Unavailable)?;
             let fatal = |e: gpu::Error| Failure::Internal(e.to_string());
-            dec.chunk_row_keep().map_err(fatal)?;
-            let work = dec.prefill_scratch().expect("prefill scratch");
-            Ok(self.vit.encode_in(g, &px, false, work).map_err(fatal)?.0)
+            match &mut self.kind {
+                TowerKind::Canvas { vit, sep } => {
+                    // the SoViT tower keeps its own buffers: no prefill-scratch dance
+                    let tiles = im.px.get_tiles().map_err(Failure::Unavailable)?;
+                    let mut rows = Vec::with_capacity(tiles.len());
+                    for px in &tiles {
+                        rows.push(vit.encode(g, px).map_err(fatal)?);
+                    }
+                    let (plan, cfg) = match &im.px {
+                        crate::worker::ImagePixels::Canvas { plan, cfg, .. } => (plan, cfg),
+                        _ => return Err(Failure::Internal("a canvas tower met a grid image".into())),
+                    };
+                    Ok(vision::minicpmv::canvas_rows(cfg, &rows, &plan.suffixes(), sep))
+                }
+                TowerKind::Grid(vit) => {
+                    let px = im.px.get().map_err(Failure::Unavailable)?;
+                    dec.chunk_row_keep().map_err(fatal)?;
+                    let work = dec.prefill_scratch().expect("prefill scratch");
+                    Ok(vit.encode_in(g, &px, false, work).map_err(fatal)?.0)
+                }
+            }
         })?;
         Ok((out, encoded, t.elapsed().as_secs_f64()))
     }
 
     pub fn destroy(self, g: &Gpu) {
-        self.vit.destroy(g);
+        match self.kind {
+            TowerKind::Grid(vit) => vit.destroy(g),
+            TowerKind::Canvas { vit, .. } => vit.destroy(g),
+        }
     }
 }
+
 
 fn cached_rows(
     shared: &mut Vec<(u64, Rows)>,
@@ -133,7 +181,8 @@ fn cached_rows(
     Ok((out, encoded))
 }
 
-/// `images` with their rows as the engine takes them.
+/// `images` with their rows as the engine takes them. A canvas image brings the positions
+/// [`expand`] computed when the prompt was laid out.
 pub fn cells<'a>(images: &'a [ImageInput], rows: &'a [Rows]) -> Vec<ImageCells<'a>> {
     images
         .iter()
@@ -143,7 +192,18 @@ pub fn cells<'a>(images: &'a [ImageInput], rows: &'a [Rows]) -> Vec<ImageCells<'
             grid: im.px.grid(),
             id: im.id,
             rows: r,
-            canvas: None,
+            canvas: match (&im.px, &im.canvas_pos) {
+                (crate::worker::ImagePixels::Canvas { plan, cfg, .. }, Some(pos)) => {
+                    Some(engine::spec::Canvas {
+                        cells: plan.prompt_cells(cfg) as u32,
+                        pos,
+                        advance: plan.prompt_positions() as u32,
+                        grid_x: plan.grid.w as u32,
+                        grid_y: plan.grid.h as u32,
+                    })
+                }
+                _ => None,
+            },
         })
         .collect()
 }
@@ -153,6 +213,7 @@ fn cold_request_keeps_image_embeddings_private() {
     let image = |id| ImageInput {
         at: 0,
         id,
+        canvas_pos: None,
         px: crate::worker::ImagePixels::Ready(vision::prep::Pixels {
             w: 32,
             h: 32,

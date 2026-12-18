@@ -83,7 +83,7 @@ fn rig_vision_mode(ctx: usize, reply: &str, tokens: (u32, u32), strict_max: bool
     let p = model::gguf::locate::mmproj_path();
     let m = model::gguf::Model::open(p).ok()?;
     let v = server::api::VisionApi {
-        cfg: vision::Config::from_gguf(&m).unwrap(),
+        tower: server::api::VisionTower::Grid(vision::Config::from_gguf(&m).unwrap()),
         min_tokens: tokens.0,
         max_tokens: tokens.1,
         strict_max,

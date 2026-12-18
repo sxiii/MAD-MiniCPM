@@ -17,6 +17,13 @@ pub struct Sep {
 }
 
 impl Sep {
+    /// The four rows `[4][proj]`, row-major (for [`vision::minicpmv::canvas_rows`]).
+    pub fn rows(&self) -> &[Vec<f32>] {
+        &self.rows
+    }
+}
+
+impl Sep {
     /// Reads `v.tok_embd_sep` (`[4][proj]`) from the mmproj GGUF.
     pub fn load(m: &Model, proj: usize) -> Sep {
         let t = m

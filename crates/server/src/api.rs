@@ -42,7 +42,7 @@ mod defaults;
 pub use defaults::SamplingOverrides;
 use defaults::*;
 mod images;
-pub use images::VisionApi;
+pub use images::{VisionApi, VisionTower};
 mod cont;
 mod prepare;
 pub use prepare::*;

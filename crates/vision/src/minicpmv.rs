@@ -393,6 +393,17 @@ impl SlicePlan {
     pub fn total_cells(&self, cfg: &Config47) -> usize {
         self.tile_cells(cfg).iter().sum()
     }
+
+    /// IMAGE_PAD cells the image occupies in a prompt: the content cells plus every
+    /// suffix row (`mtmd_image_tokens::n_tokens` for `MTMD_POS_TYPE_CANVAS`).
+    pub fn prompt_cells(&self, cfg: &Config47) -> usize {
+        self.total_cells(cfg) + self.suffixes().iter().map(|s| s.rows().len()).sum::<usize>()
+    }
+
+    /// Text positions the chunk consumes: one slot per tile plus the suffix rows.
+    pub fn prompt_positions(&self) -> usize {
+        1 + self.slices.len() + self.suffixes().iter().map(|s| s.rows().len()).sum::<usize>()
+    }
 }
 
 /// Map a tile coordinate onto the canvas: `round(linspace(0, canvas - 1, grid))`,
@@ -689,6 +700,17 @@ mod tests {
             vec![Suffix::OvSlice, Suffix::Slice, Suffix::Slice, Suffix::Last]
         );
         assert_eq!(p.tile_cells(&c), vec![75, 60, 60, 60]); // overview 1400×168 → 25×3
+    }
+
+    #[test]
+    fn prompt_cells_and_positions() {
+        let c = cfg();
+        let single = slice_plan(&c, size(448, 448));
+        assert_eq!(single.prompt_cells(&c), 65); // 8×8 + </image>
+        assert_eq!(single.prompt_positions(), 2);
+        let p = slice_plan(&c, size(1000, 800));
+        assert_eq!(p.prompt_cells(&c), 325); // 5×63 + 10 suffix rows
+        assert_eq!(p.prompt_positions(), 15); // 5 tiles + 10 suffix rows
     }
 
     #[test]

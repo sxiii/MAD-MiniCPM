@@ -472,26 +472,26 @@ stays untouched.
 
 **Steps:**
 
-1. [ ] **vision: canvas geometry** (`vision::minicpmv`): `Suffix` rows/types +
+1. [x] **vision: canvas geometry** (`vision::minicpmv`): `Suffix` rows/types +
    `SlicePlan::suffixes`/`tile_cells`/`total_cells`, `canvas_scale`,
    `canvas_pos(plan, cfg, pos_0) -> (Vec<[u32;3]>, n_pos)`. CPU, unit-tested
    against hand-computed mtmd semantics (single tile, 3×2 grid, tie-to-even).
-2. [ ] **engine: image assembly**: load `v.tok_embd_sep`; per image run the
+2. [x] **engine: image assembly**: load `v.tok_embd_sep`; per image run the
    slice plan → per-tile resize/normalise → tower (GPU `vit47::encode`, CPU
    `reference::minicpmv_vit::forward_image`) → interleave the suffix rows →
    canvas rows `[cells][2048]` + a content id. The tower is built for the
    biggest tile (448² → 1024 patches), not the test's 64.
-3. [ ] **engine/spec: `ImageCells.canvas`** (additive):
+3. [x] **engine/spec: `ImageCells.canvas`** (additive):
    `Canvas { cells, pos, advance, grid_x, grid_y }`; `Plan` takes cell count,
    positions, advance and the identity shape from it; qwen3vl call sites keep
    `canvas: None`. Identity key: id words + `nx = cells`, `ny = grid_x +
    16·grid_y` (the id already names the content; the shape is the cheap guard).
-4. [ ] **prompt layout + integration test**: `VISION_START`, the canvas cells
+4. [x] **prompt layout + integration test**: `VISION_START`, the canvas cells
    (`IMAGE_PAD`), `VISION_END`; a `vit_llm`-style test runs a MiniCPM-V image
    through tower → `generate_in` with the canvas and checks the decode is
    stable and the positions match `canvas_pos` (CPU reference first).
-5. [ ] **server wiring**: `api/images.rs` grows the MiniCPM-V path (slice
+5. [x] **server wiring**: `api/images.rs` grows the MiniCPM-V path (slice
    plan → tiles → tower → canvas rows/positions); the chat template renders
    the image part as one `` marker per image.
-6. [ ] **on-card run**: the GPU integration test (user runs it; logs read
+6. [ ] **on-card run**: the GPU integration test `minicpmv_vit_llm::canvas_prompt` (user runs it; logs read
    from `~/dumps/logs`).

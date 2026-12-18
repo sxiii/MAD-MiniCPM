@@ -4,7 +4,7 @@ use serde_json::json;
 #[test]
 fn reconstructed_pixels_are_identical_and_consume_context() {
     let vision = VisionApi {
-        cfg: vision::Config {
+        tower: VisionTower::Grid(vision::Config {
             patch: 16,
             merge: 2,
             width: 1152,
@@ -17,7 +17,7 @@ fn reconstructed_pixels_are_identical_and_consume_context() {
             eps: 1e-6,
             mean: [0.5; 3],
             std: [0.5; 3],
-        },
+        }),
         min_tokens: 16,
         max_tokens: 16,
         strict_max: true,
