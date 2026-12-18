@@ -663,6 +663,7 @@ impl Vit47 {
                 pad: 0,
             },
         );
+        r.barrier(); // the permute below reads the hr rows this writes
         r.dispatch(
             &self.k_perm,
             [(n * W).div_ceil(256), 1, 1],
@@ -687,6 +688,7 @@ impl Vit47 {
         self.mul(r, self.merger + 1, n, W);
         // out bias, inverse permute, residual
         self.add(r, wa + self.lay.c, pa + moutb as u64 * 4, wa + self.lay.o, W, W, n, 0);
+        r.barrier(); // the inverse permute reads the o rows this writes
         r.dispatch(
             &self.k_perm,
             [(n * W).div_ceil(256), 1, 1],
@@ -712,6 +714,7 @@ impl Vit47 {
         self.gelu(r, ru, pad(ru), nds, dsupb, false);
         self.mul(r, self.merger + 3, nds, W);
         self.add(r, wa + self.lay.c, wa + self.lay.mean, wa + self.lay.x, W, W, nds, 1);
+        r.barrier(); // the bias add below reads the x rows the mean add writes
         self.add(r, wa + self.lay.x, pa + dsdownb as u64 * 4, wa + self.lay.x, W, W, nds, 0);
         r.barrier();
         nds
@@ -739,6 +742,7 @@ impl Vit47 {
                 pad: 0,
             },
         );
+        r.barrier(); // the gather below reads the o rows this writes
         r.dispatch(
             &self.k_dsgather,
             [(g.cells * W).div_ceil(256), 1, 1],
@@ -832,7 +836,7 @@ impl Vit47 {
             gpu.run(&cmds)?;
             let n = if (upto as usize) <= self.cfg.insert_lid + 1 { g.n } else { g.nds };
             let mut xb = vec![0u8; (n * W * 4) as usize];
-            gpu.download(&self.work, self.wa + self.lay.x, &mut xb)?;
+            gpu.download(&self.work, self.lay.x, &mut xb)?;
             let xs: Vec<f32> = xb.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
             if let Some(i) = xs.iter().position(|v| !v.is_finite()) {
                 let hi = (i + 4).min(xs.len());
@@ -848,7 +852,7 @@ impl Vit47 {
             if upto == last {
                 let cells = g.cells;
                 let mut eb = vec![0u8; (cells * PROJ * 4) as usize];
-                gpu.download(&self.io, self.io.addr + self.lay.emb, &mut eb)?;
+                gpu.download(&self.io, self.lay.emb, &mut eb)?;
                 let es: Vec<f32> = eb.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
                 match es.iter().position(|v| !v.is_finite()) {
                     Some(i) => {
@@ -863,7 +867,8 @@ impl Vit47 {
                     None => eprintln!("bisect: all {last} stages finite, embeddings ok"),
                 }
             } else {
-                eprintln!("bisect: stage {upto} ({}) ok", self.stage_name(upto));
+                let mx = xs.iter().fold(0f32, |m, &v| m.max(v.abs()));
+                eprintln!("bisect: stage {upto} ({}) ok — max|x| {mx:.4}", self.stage_name(upto));
             }
         }
         let g = self.geoms.get(&(pw, ph)).unwrap();
