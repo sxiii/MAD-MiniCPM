@@ -168,9 +168,7 @@ fn align_round(v: f64) -> usize {
     let diff = v - fl;
     let r = if diff > 0.5 {
         fl + 1.0
-    } else if diff < 0.5 {
-        fl
-    } else if (fl as i64) % 2 == 0 {
+    } else if diff < 0.5 || (fl as i64) % 2 == 0 {
         fl
     } else {
         fl + 1.0
@@ -208,7 +206,7 @@ fn best_grid(max_slice: usize, multiple: usize, log_ratio: f32) -> Size {
         }
         let n = n as usize;
         for m in 1..=n {
-            if n % m != 0 {
+            if !n.is_multiple_of(m) {
                 continue;
             }
             let err = (log_ratio - (m as f32 / (n / m) as f32).ln()).abs();
@@ -320,6 +318,146 @@ pub fn ds_idx(off_r: usize, off_c: usize, ds_h: usize, ds_w: usize, stride_w: us
             (0..ds_w).map(move |j| (2 * i + off_r) * stride_w + 2 * j + off_c)
         })
         .collect()
+}
+
+/// Separator rows appended after each tile (`mtmd_suffix_type` in `mtmd-impl.h`):
+/// every variant maps to one or more learned rows of `v.tok_embd_sep`
+/// (row 0 = `</image>`, 1 = `<slice>`, 2 = `</slice>`, 3 = `\n`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suffix {
+    /// Single-tile image: `</image>`.
+    Ov,
+    /// Overview of a sliced image: `</image><slice>`.
+    OvSlice,
+    /// Interior slice: `</slice><slice>`.
+    Slice,
+    /// Right-most slice of a non-final row: `</slice>\n<slice>`.
+    RowEnd,
+    /// The very last slice: `</slice>`.
+    Last,
+}
+
+impl Suffix {
+    /// Rows of `v.tok_embd_sep` emitted after the tile (`mtmd_suffix_rows`).
+    pub fn rows(&self) -> &'static [u32] {
+        match self {
+            Suffix::Ov => &[0],
+            Suffix::OvSlice => &[0, 1],
+            Suffix::Slice => &[2, 1],
+            Suffix::RowEnd => &[2, 3, 1],
+            Suffix::Last => &[2],
+        }
+    }
+}
+
+impl SlicePlan {
+    /// Separator after each entry `[overview, slices…]` in chunk order
+    /// (`add_canvas_chunk` in `mtmd.cpp`).
+    pub fn suffixes(&self) -> Vec<Suffix> {
+        let mut v = Vec::with_capacity(self.slices.len() + 1);
+        v.push(if self.slices.is_empty() {
+            Suffix::Ov
+        } else {
+            Suffix::OvSlice
+        });
+        for (k, _) in self.slices.iter().enumerate() {
+            let (x, y) = (k % self.grid.w, k / self.grid.w);
+            v.push(if y + 1 == self.grid.h && x + 1 == self.grid.w {
+                Suffix::Last
+            } else if x + 1 == self.grid.w {
+                Suffix::RowEnd
+            } else {
+                Suffix::Slice
+            });
+        }
+        v
+    }
+
+    /// Token cells per tile (overview first), suffix rows excluded.
+    pub fn tile_cells(&self, cfg: &Config47) -> Vec<usize> {
+        let tile = |s: Size| {
+            let (cx, cy) = cfg.cells(s.w, s.h);
+            cx * cy
+        };
+        let mut v = vec![tile(self.overview)];
+        v.extend(
+            self.slices
+                .iter()
+                .map(|s| tile(Size { w: s.w, h: s.h })),
+        );
+        v
+    }
+
+    /// Total embedding cells the image contributes, suffix rows excluded.
+    pub fn total_cells(&self, cfg: &Config47) -> usize {
+        self.tile_cells(cfg).iter().sum()
+    }
+}
+
+/// Map a tile coordinate onto the canvas: `round(linspace(0, canvas - 1, grid))`,
+/// ties break to even (`mtmd_canvas_scale`).
+pub fn canvas_scale(coord: u32, grid: u32, canvas: u32) -> u32 {
+    if grid <= 1 || canvas <= 1 {
+        return 0;
+    }
+    let v = coord as f64 * (canvas - 1) as f64 / (grid - 1) as f64;
+    v.round_ties_even().min((canvas - 1) as f64) as u32
+}
+
+/// M-RoPE positions of a whole canvas chunk (`mtmd_canvas_decoder_pos` + `get_n_pos`).
+///
+/// One chunk = the overview plus all slices row-major; `pos_0` is the position of the
+/// chunk's first cell, so the `<image>` token at `pos_0 - 1` shares the spatial origin
+/// (`base`). Every cell of a tile takes ONE temporal slot `t` (all three spatial slots
+/// follow the tile's canvas position); the separators after tile `k` take consecutive
+/// positions `t + 1 + j`. The overview is stretched over the whole canvas
+/// ([`canvas_scale`]); each slice fills its own canvas cell.
+///
+/// Returns the per-cell positions (as `[t, y, x]`, matching the engine's M-RoPE table)
+/// and the number of text positions the chunk consumes (`n_pos = Σ(1 + n_sep)`).
+pub fn canvas_pos(plan: &SlicePlan, cfg: &Config47, pos_0: u32) -> (Vec<[u32; 3]>, u32) {
+    assert!(pos_0 >= 1, "the <image> token position underflows");
+    let tiles: Vec<Size> = std::iter::once(plan.overview)
+        .chain(plan.slices.iter().map(|s| Size { w: s.w, h: s.h }))
+        .collect();
+    let grids: Vec<(usize, usize)> = tiles.iter().map(|t| cfg.cells(t.w, t.h)).collect();
+    // token grid of the LAST entry; the other entries' grids are scaled from it
+    let (nx, ny) = *grids.last().unwrap();
+    let (last_w, last_h) = (tiles.last().unwrap().w, tiles.last().unwrap().h);
+    let tiled = !plan.slices.is_empty();
+    let canvas_w = if tiled { plan.grid.w * nx } else { nx };
+    let canvas_h = if tiled { plan.grid.h * ny } else { ny };
+    let base = pos_0 - 1;
+    let suffixes = plan.suffixes();
+    let mut pos = Vec::new();
+    let mut t = pos_0;
+    for (k, _) in tiles.iter().enumerate() {
+        // canvas_tile_grid: entry pixels scaled to the last entry's token grid
+        let (gw, gh) = (tiles[k].w * nx / last_w, tiles[k].h * ny / last_h);
+        for i in 0..gw * gh {
+            let (row, col) = (i / gw, i % gw);
+            let (h, w) = if k == 0 {
+                (
+                    canvas_scale(row as u32, gh as u32, canvas_h as u32),
+                    canvas_scale(col as u32, gw as u32, canvas_w as u32),
+                )
+            } else {
+                let s = k - 1;
+                (
+                    ((s / plan.grid.w) * ny + row) as u32,
+                    ((s % plan.grid.w) * nx + col) as u32,
+                )
+            };
+            pos.push([t, base + h, base + w]);
+        }
+        let rows = suffixes[k].rows();
+        for j in 0..rows.len() {
+            let p = t + 1 + j as u32;
+            pos.push([p; 3]);
+        }
+        t += 1 + rows.len() as u32;
+    }
+    (pos, t - pos_0)
 }
 
 #[cfg(test)]
@@ -452,5 +590,102 @@ mod tests {
             mean: [0.5; 3],
             std: [0.5; 3],
         }
+    }
+
+    #[test]
+    fn suffix_rows_and_assignment() {
+        assert_eq!(Suffix::Ov.rows(), [0u32]);
+        assert_eq!(Suffix::OvSlice.rows(), [0, 1]);
+        assert_eq!(Suffix::Slice.rows(), [2, 1]);
+        assert_eq!(Suffix::RowEnd.rows(), [2, 3, 1]);
+        assert_eq!(Suffix::Last.rows(), [2]);
+
+        let c = cfg();
+        // single tile: overview only, `</image>`
+        let p = slice_plan(&c, size(400, 300));
+        assert_eq!(p.suffixes(), vec![Suffix::Ov]);
+        assert_eq!(p.tile_cells(&c), vec![63]);
+        assert_eq!(p.total_cells(&c), 63);
+
+        // 2×2 grid: the right column closes rows, the final slice closes the canvas
+        let p = slice_plan(&c, size(1000, 800));
+        assert_eq!(
+            p.suffixes(),
+            vec![
+                Suffix::OvSlice,
+                Suffix::Slice,
+                Suffix::RowEnd,
+                Suffix::Slice,
+                Suffix::Last
+            ]
+        );
+        assert_eq!(p.tile_cells(&c), vec![63; 5]);
+        assert_eq!(p.total_cells(&c), 315);
+
+        // 3×1 grid: one row, no RowEnd
+        let p = slice_plan(&c, size(2000, 200));
+        assert_eq!(
+            p.suffixes(),
+            vec![Suffix::OvSlice, Suffix::Slice, Suffix::Slice, Suffix::Last]
+        );
+        assert_eq!(p.tile_cells(&c), vec![75, 60, 60, 60]); // overview 1400×168 → 25×3
+    }
+
+    #[test]
+    fn canvas_scale_ties_to_even() {
+        assert_eq!(canvas_scale(0, 5, 10), 0);
+        assert_eq!(canvas_scale(4, 5, 10), 9);
+        assert_eq!(canvas_scale(1, 3, 4), 2); // 1.5 → 2
+        assert_eq!(canvas_scale(1, 3, 6), 2); // 2.5 → 2 (ties to even)
+        assert_eq!(canvas_scale(2, 3, 6), 5); // 5.0
+        assert_eq!(canvas_scale(3, 2, 3), 2); // 6.0 → clamped to canvas − 1
+        assert_eq!(canvas_scale(0, 1, 8), 0); // grid ≤ 1
+        assert_eq!(canvas_scale(0, 4, 1), 0); // canvas ≤ 1
+    }
+
+    #[test]
+    fn canvas_pos_single_tile() {
+        let c = cfg();
+        let plan = slice_plan(&c, size(448, 448));
+        assert_eq!(plan.overview, size(448, 448));
+        let (pos, n_pos) = canvas_pos(&plan, &c, 10);
+        // 8×8 cells share t = 10; the spatial origin is base = 9 (<image> sits there)
+        assert_eq!(pos.len(), 64 + 1); // + the `</image>` separator
+        for (i, p) in pos[..64].iter().enumerate() {
+            assert_eq!(*p, [10, 9 + (i / 8) as u32, 9 + (i % 8) as u32]);
+        }
+        assert_eq!(pos[64], [11; 3]);
+        assert_eq!(n_pos, 2); // one tile slot + one separator
+    }
+
+    #[test]
+    fn canvas_pos_2x2_grid() {
+        let c = cfg();
+        let plan = slice_plan(&c, size(1000, 800));
+        let (pos, n_pos) = canvas_pos(&plan, &c, 100);
+        // tiles are all 504×392 → (9, 7) cells; canvas = 2·9 × 2·7, base = 99
+        // entry layout: [ov 63 + 2 sep][s0 63 + 2][s1 63 + 3][s2 63 + 2][s3 63 + 1]
+        assert_eq!(n_pos, 15);
+        assert_eq!(
+            pos.len(),
+            63 * 5 + 2 + 2 + 3 + 2 + 1
+        );
+        // overview stretched over the whole canvas: origin cell, then the tie-to-even rows
+        assert_eq!(pos[0], [100, 99, 99]);
+        assert_eq!(pos[27], [100, 99 + 6, 99]); // row 3 of 7 over canvas 14 → round(6.5) = 6
+        assert_eq!(pos[36], [100, 99 + 9, 99]); // row 4 → round(8.67) = 9
+        assert_eq!(pos[1], [100, 99, 99 + 2]); // col 1 → round(2.125) = 2
+        assert_eq!(pos[4 + 36], [100, 99 + 9, 99 + 8]); // row 4, col 4 → round(8.5) = 8 (even)
+        // separators after the overview take consecutive positions
+        assert_eq!(pos[63], [101; 3]);
+        assert_eq!(pos[64], [102; 3]);
+        // slice 0 (y0, x0) fills the top-left canvas cell at t = 103
+        assert_eq!(pos[65], [103, 99, 99]);
+        assert_eq!(pos[65 + 62], [103, 99 + 6, 99 + 8]); // its last cell
+        // slice 3 (y1, x1) fills the bottom-right cell at t = 113
+        let s3 = (63 + 2) + (63 + 2) + (63 + 3) + (63 + 2);
+        assert_eq!(pos[s3], [113, 99 + 7, 99 + 9]); // s = 3: h = (3/2)·7, w = (3%2)·9
+        assert_eq!(pos[s3 + 62], [113, 99 + 13, 99 + 17]); // the canvas corner
+        assert_eq!(pos[pos.len() - 1], [114; 3]); // the final `</slice>`
     }
 }

@@ -440,3 +440,58 @@ the parity step with the env set; `bisect_stage()` is the public unit.
 Layout integration (decoder/serving): suffix `tok_embd_sep` rows (single:
 OV={0}; overview+slices: 10 rows), M-RoPE positions for the image cells,
 VISION_START/END tokens. The tower itself is done.
+
+## 11. Phase 5b — layout integration: the canvas into the sequence (plan, 2026-12-18)
+
+The tower emits `[cells][2048]` per tile; the sequence needs them laid out like
+llama.cpp's `MTMD_POS_TYPE_CANVAS` chunk (mtmd.cpp `add_canvas_chunk` +
+`mtmd_canvas_decoder_pos`): **one chunk per image** — overview then all slices
+row-major — with a learned separator after every tile and canvas M-RoPE
+positions. The engine's vision plumbing (`decode/vision.rs` `set_positions`,
+`spec/images.rs` `Plan`, the reference `Cells`) already takes explicit
+per-cell `(t, y, x)` positions, so the work is the canvas geometry, the row
+assembly and an additive `ImageCells` extension; the proven qwen3vl grid path
+stays untouched.
+
+**The canvas scheme (from mtmd, ported faithfully):**
+
+- `v.tok_embd_sep` `[2048][4]`: row 0 `</image>`, 1 `<slice>`, 2 `</slice>`,
+  3 `\n`. Suffix rows per tile: overview alone `{0}`; overview-then-slices
+  `{0,1}`; slice→slice `{2,1}`; slice at row end `{2,3,1}`; last slice `{2}`.
+  A single 448² tile therefore costs 64 cells + 1 separator; a 3×2-grid image
+  costs 65 + (64+2)·4 + 64+4 + 64+3 + 64+1 cells.
+- Positions (`mtmd_canvas_decoder_pos`): `base = pos_0 − 1` is the ``
+  (VISION_START) token's position — every tile shares it as spatial origin.
+  **A tile takes ONE position in slot t** (all its cells share it); each
+  separator takes one (`p = t+1+j`, all slots equal — text-like). Spatial:
+  the overview is *stretched over the whole canvas* (`canvas_scale`,
+  round-half-to-even linspace), each slice fills its own canvas cell
+  (`h = (s/grid_x)·ny + row`, `w = (s%grid_x)·nx + col`). `nx/ny` = the LAST
+  entry's token grid; the canvas is `grid_x·nx × grid_y·ny` (tiled) or the
+  tile itself (single). The chunk adds `Σ(1 + n_sep)` text positions.
+
+**Steps:**
+
+1. [ ] **vision: canvas geometry** (`vision::minicpmv`): `Suffix` rows/types +
+   `SlicePlan::suffixes`/`tile_cells`/`total_cells`, `canvas_scale`,
+   `canvas_pos(plan, cfg, pos_0) -> (Vec<[u32;3]>, n_pos)`. CPU, unit-tested
+   against hand-computed mtmd semantics (single tile, 3×2 grid, tie-to-even).
+2. [ ] **engine: image assembly**: load `v.tok_embd_sep`; per image run the
+   slice plan → per-tile resize/normalise → tower (GPU `vit47::encode`, CPU
+   `reference::minicpmv_vit::forward_image`) → interleave the suffix rows →
+   canvas rows `[cells][2048]` + a content id. The tower is built for the
+   biggest tile (448² → 1024 patches), not the test's 64.
+3. [ ] **engine/spec: `ImageCells.canvas`** (additive):
+   `Canvas { cells, pos, advance, grid_x, grid_y }`; `Plan` takes cell count,
+   positions, advance and the identity shape from it; qwen3vl call sites keep
+   `canvas: None`. Identity key: id words + `nx = cells`, `ny = grid_x +
+   16·grid_y` (the id already names the content; the shape is the cheap guard).
+4. [ ] **prompt layout + integration test**: `VISION_START`, the canvas cells
+   (`IMAGE_PAD`), `VISION_END`; a `vit_llm`-style test runs a MiniCPM-V image
+   through tower → `generate_in` with the canvas and checks the decode is
+   stable and the positions match `canvas_pos` (CPU reference first).
+5. [ ] **server wiring**: `api/images.rs` grows the MiniCPM-V path (slice
+   plan → tiles → tower → canvas rows/positions); the chat template renders
+   the image part as one `` marker per image.
+6. [ ] **on-card run**: the GPU integration test (user runs it; logs read
+   from `~/dumps/logs`).
