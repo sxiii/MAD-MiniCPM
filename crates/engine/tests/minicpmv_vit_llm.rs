@@ -16,11 +16,21 @@ use engine::weights::load;
 use gpu::Gpu;
 use reference::minicpmv_vit::Vit47 as RefVit47;
 use reference::{dump, ops::Act, Cells, KvFmt, Logits, Reference, State, Trace};
+use std::path::{Path, PathBuf};
 use vision::minicpmv::{slice_plan, Config47, Size};
 use vision::prep::Pixels;
 use vision::{Grid, IMAGE_PAD, VISION_END, VISION_START};
 
 const CTX: u32 = 65536;
+
+/// The repo's convention (as `minicpm.rs`): an env override, then the checkout's root.
+fn find(env_key: &str, file: &str) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var(env_key) {
+        return Some(PathBuf::from(p));
+    }
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(file);
+    p.exists().then_some(p)
+}
 
 fn config<'a>(n: usize, depth: usize, eog: &'a [u32], images: &'a [ImageCells<'a>]) -> Config<'a> {
     Config {
@@ -60,10 +70,13 @@ fn synthetic(w: usize, h: usize) -> Vec<u8> {
 #[test]
 #[ignore = "GPU"]
 fn canvas_prompt() {
-    let (Ok(w), Ok(mm)) = (
-        model::Weights::open(gguf::locate::model_path()),
-        gguf::Model::open(gguf::locate::mmproj_path()),
+    let (Some(model), Some(mmp)) = (
+        find("MINICPM_GGUF", "MiniCPM-V-4_7-35B-A3B-IQ4_XS.gguf"),
+        find("MMPROJ", "mmproj-model-f16.gguf"),
     ) else {
+        return eprintln!("model or mmproj absent, skipped");
+    };
+    let (Ok(w), Ok(mm)) = (model::Weights::open(model), gguf::Model::open(mmp)) else {
         return eprintln!("model or mmproj absent, skipped");
     };
     let cfg = Config47::from_gguf(&mm).unwrap();
