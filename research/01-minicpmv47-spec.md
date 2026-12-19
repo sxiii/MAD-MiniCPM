@@ -1167,3 +1167,18 @@ never force, the cut keeps think + close). Server lib: 74 tests.
 
 **On-card check pending**: one chat request with `thinking_budget_tokens` (server with
 `--reasoning-budget` off) — the answer must contain the forced close and continue after it.
+
+### 21.2 The on-card check is moot for this GGUF (found while verifying)
+
+The user's `thinking_budget_tokens: 24` curl produced a plain story with no `reasoning_content` —
+the budget never reached the engine. The cause is the model, not the code: MiniCPM-V 4.7's GGUF
+chat template **hard-disables thinking** (its own comment: "thinking hard-disabled for llama.cpp
+GGUF") — the generation prompt ends with an empty CLOSED block, `assistant.
+
+` (hexdump of `amd-engine --model ... render`, 27 tokens — the same 27 the server reported).
+`prepare` sets `thinking = prompt.ends_with("")` → false, and `chat.rs` drops the budget
+(`think_budget.filter(|_| thinking)`) — by design: a model that never thinks has no block to
+force shut. So item 2's two-pass path is **dormant for this GGUF**: correct (5 host tests, the
+API plumbing is the Qwen4 `budget::run` contract), but unreachable until a template that ends the
+prompt with `</think>` is used (the http.rs fixture's template does exactly that). Not worth patching the model file or adding a template-override flag for; if a thinking-enabled MiniCPM export ever appears, the check is one curl away.
+
