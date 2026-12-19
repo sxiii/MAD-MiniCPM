@@ -4,7 +4,6 @@
 1904 crates/engine/src/minicpm.rs
 468 crates/engine/src/spec/images.rs
 413 crates/engine/src/spec/machine.rs
-440 crates/reference/src/minicpmv_vit.rs
 431 crates/server/src/engine_worker/run.rs
 1052 crates/server/src/hud.rs
 - crates/tokenizer/src/unicode_data.rs
