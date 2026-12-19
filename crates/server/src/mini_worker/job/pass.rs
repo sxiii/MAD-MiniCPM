@@ -181,15 +181,19 @@ pub(super) fn run(
     {
         let anchor = *generated.last().unwrap();
         fresh(&mut *params, &mut *rng, &hist);
+        // the round log's drafted/accepted are the stats deltas: the drafter's `proposals` is
+        // always a BLOCK-wide vector with only the first `cols - 1` filled, so its length is no
+        // measure of what the window verified — the deltas are exactly the bench's draft_n
+        let (d0, a0) = shop.driver.draft_counts();
         if let Some(round) = gpu_stop!(shop.driver.round(anchor, cell, &params, cell)) {
+            let (d1, a1) = shop.driver.draft_counts();
             round_ms.push(round.round_s as f32 * 1e3);
-            // the round log (item 3): the facts the round already carries — `pos` is the cell the
-            // window started at, `drafted` the proposals the window verifies, `accepted` the
-            // confirmed drafts (the correcting/bonus column is not a confirmation)
+            // `pos` is the cell the window started at; `accepted` the confirmed drafts (the
+            // correcting/bonus column is not a confirmation); `match_k` the confirmed prefix
             log.push(crate::rounds::MiniRound {
                 pos: cell,
-                drafted: round.draft.proposals.len() as u32,
-                accepted: round.taken.len().saturating_sub(1) as u32,
+                drafted: d1.saturating_sub(d0) as u32,
+                accepted: a1.saturating_sub(a0) as u32,
                 match_k: round.confirmed as u32,
                 draft_ms: round.draft_s as f32 * 1e3,
                 verify_ms: round.window_s as f32 * 1e3,
