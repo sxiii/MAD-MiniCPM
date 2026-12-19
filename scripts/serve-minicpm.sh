@@ -53,11 +53,14 @@ EOF
 
 # extra server args, as in the bench script (e.g. SRV_ARGS="--round-log /tmp/rounds.jsonl")
 SRV_ARGS=${SRV_ARGS:-}
+# the control center: off by default (the script reads the server's output); SRV_ARGS="--hud" wins
+HUD_FLAG=--no-hud
+case " $SRV_ARGS " in *" --hud "*) HUD_FLAG=--hud ;; esac
 
 # --preload: the 17.4 GiB load happens before the first request, so the smoke's first curl
 # measures generation, not the load
 "$BIN" --model "$MODEL" --mmproj "$MMPROJ" --drafter "$DRAFTER" \
-    --ctx 4096 --port "$PORT" --no-hud --preload $SRV_ARGS \
+    --ctx 4096 --port "$PORT" $HUD_FLAG --preload $SRV_ARGS \
     >"$LOG" 2>&1 &
 SRV=$!
 if [ "${SERVE_KEEP:-0}" != "1" ]; then

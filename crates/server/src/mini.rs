@@ -167,6 +167,25 @@ pub fn serve(path: PathBuf, a: &[String]) {
             cap: images.cap,
         });
     }
+    // the control center shows the model it reports and whether the canvas tower is on
+    if let Some(state) = &hud_state {
+        let vision = opt
+            .vision
+            .as_ref()
+            .map(|v| {
+                let file = v
+                    .mmproj
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| v.mmproj.display().to_string());
+                format!("mmproj on · {file}")
+            })
+            .unwrap_or_else(|| "off".into());
+        server::hud::update(&Some(state.clone()), |s| {
+            s.model = app.model_id.clone();
+            s.vision = vision;
+        });
+    }
     let number = |k: &str| {
         arg(k).map(|v| {
             v.parse::<f32>()

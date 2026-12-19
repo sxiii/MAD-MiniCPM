@@ -1249,3 +1249,54 @@ solo second disappears — the wall drops 16%. The trade the numbers name: the p
 falls from 240 (solo spec) to 155 (batch) — throughput over one user's latency under a burst;
 `--coalesce 0` keeps the old shape, and a bigger window would pack more of the burst at a larger
 ttft for the late arrivals (the 328 ms max is the second batch either way).
+
+## 24. The drafter-path measurement plan (the GPU round profile)
+
+The single-stream round is the last unmeasured frontier: ~12.5 ms of which ~5.9 ms is the
+drafter and ~6.5 ms the verify (§22's logs, run 20261219-011451). §16/§17/§20 closed the window
+width and the batched-drafter directions with arithmetic, but nobody has decomposed *where the
+drafter's 5.9 ms goes*. This plan measures it with what already exists — no kernel changes, no
+new code: `--round-log` (item 3) already emits one JSON line per spec round with `draft_ms`,
+`verify_ms`, `round_ms`, `drafted`, `accepted`, `match_k`.
+
+**The collection** (on-card, user runs):
+
+1. Per-round profile, text mode, stable averages:
+   ```
+   rm -f /tmp/rounds-*.jsonl
+   SRV_ARGS="--round-log /tmp/rounds-text.jsonl" ./scripts/serve-minicpm.sh   # SERVE_KEEP=1 to keep it up
+   # then, against the kept server:
+   SEEDS=5 N=512 MODES=text ./scripts/bench-minicpm.sh   # needs SRV_ARGS passthrough or a manual curl loop
+   ```
+   (the bench script starts its own server; with `SERVE_KEEP=1` + the log flag, or simply add
+   `--round-log` to the bench's own `SRV_ARGS`.)
+2. The same for `MODES=canvas` (the image path's rounds: 18 rounds, 59% acceptance in the smoke).
+3. A width sweep for the decomposition: the adaptive ladder picks 2-4 columns by acceptance; the
+   profile wants all three widths on the same prompt. `--round-log`'s `drafted` per round gives
+   the width (drafted = cols − 1), so one run with the ladder is enough — bucket the rounds by
+   `drafted`.
+
+**What to compute** (python over the JSONL, ~20 lines):
+
+- `draft_ms / drafted` — the drafter's cost per draft token. Linear in the step count ⇒ the
+  drafter is bandwidth-bound on its own 424 MB of weights (each draft step reads them all);
+  sub-linear ⇒ there is per-round fixed cost to shave.
+- `verify_ms` bucketed by `drafted` — the verify's cost per column. Flat ⇒ the trunk's columns
+  are nearly free (the §19 arithmetic's premise); rising ⇒ the verify carries per-column cost.
+- `round_ms − draft_ms − verify_ms` — the per-round overhead (host sync, sampler dispatch, the
+  two command buffers' hand-off). > 1 ms ⇒ a host-side target.
+- `accepted / drafted` by `match_k` — where the misses are (first column vs deep).
+- The same four numbers for text vs canvas.
+
+**The decision tree** the numbers feed:
+
+| finding | next move |
+|---|---|
+| draft cost linear, draft ≫ verify | the drafter is the whole game: a Q4 drafter, a smaller drafter, or fewer steps at low EMA (the ladder already narrows — measure what the narrow run's `draft_ms` says about the floor) |
+| draft cost has a fixed part | profile the drafter's recording (dispatch count per step); the target is the launches, not the weights |
+| overhead > 1 ms | the sampler / hand-off path, host-side |
+| verify rises with columns | re-open §16's 6-column question with the decomposition instead of the aggregate |
+
+**The bar**: any change must keep the greedy reference output (the §16 accept rule is
+column-local) and be measured on the same bench shape (text, 5 seeds, N=512) — the plan's whole
+point is to replace guesswork with the decomposition before touching a kernel.

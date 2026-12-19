@@ -28,6 +28,8 @@ TEMP=${TEMP:-0.0}
 CONCUR=${CONCUR:-4}
 # extra server args, e.g. SRV_ARGS="--batch 4" for the batching benchmark (item 9)
 SRV_ARGS=${SRV_ARGS:-}
+HUD_FLAG=--no-hud
+case " $SRV_ARGS " in *" --hud "*) HUD_FLAG=--hud ;; esac
 URL=${BENCH_SERVER:-http://127.0.0.1:$PORT}
 OUT=$REPO/bench/results/minicpm-$(date +%Y%m%d-%H%M%S).jsonl
 mkdir -p "$REPO/bench/results"
@@ -48,7 +50,7 @@ if [[ -z ${BENCH_SERVER:-} ]]; then
     echo "starting the MiniCPM server on port $PORT (modes: $MODES) …"
     cargo build --release -p server || exit 1
     "$REPO/target/release/amd-engine-server" --model "$MODEL" --mmproj "$MMPROJ" --drafter "$DRAFTER" \
-        --ctx 4096 --port "$PORT" --no-hud --preload $SRV_ARGS >"$OUT.log" 2>&1 &
+        --ctx 4096 --port "$PORT" $HUD_FLAG --preload $SRV_ARGS >"$OUT.log" 2>&1 &
     SRV=$!
     trap 'kill $SRV 2>/dev/null; wait $SRV 2>/dev/null' EXIT
     for i in $(seq 1 900); do
