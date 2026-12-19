@@ -1315,23 +1315,31 @@ workgroup. `MAX_CTX` is now `4096 · 64 = 262,144`, the model's native `context_
 budget check is the only bound left. Host test: `tiled_combine_matches_the_single_pass` (engine
 lib) pins the tiling arithmetic against the single-pass form at 1…4,096 chunks.
 
-**What a context costs on the card** (one sequence): the trunk KV is 20.5 KB/cell (10 attn
-layers × 2 KV heads × 256 dim × f16 × k+v), the DSpark drafter's own KV 10.2 KB/cell (5 layers,
-two planes), the scratch (part × the four window copies + mpos) ≈ 1.3 KB/cell. With the ~2.8 GB
-free on a 24 GB card (20.2 GB of weights + tower + drafter, 1 GB reserve, less with a desktop):
+**What a context costs on the card** (one sequence, measured on the card 2026-12-19): the trunk
+arena ≈ 22 KB/cell (the KV 20 KB — 10 attn layers × 2 KV heads × 256 dim × f16 × k+v — plus the
+part × the four window copies and the mpos), the DSpark drafter's own KV ≈ 10 KB/cell (5 layers,
+two planes). After the weights load, the budget reports **6.02 GiB free** — not the ~2.8 GB this
+section first guessed (the device weights are smaller than the file size suggests; the drafter's
+weights add 0.42 GiB, and each arena check keeps a reserve of its own, 1 GiB trunk / 0.25 GiB
+drafter — desktop headroom, not to be shaved):
 
-| `--ctx` | trunk KV | + drafter | total | fits |
+| `--ctx` | trunk arena | drafter arena | fits, with drafter | fits, without |
 |---|---|---|---|---|
-| 16,384 (old cap) | 0.34 GB | 0.17 GB | 0.5 GB | ✓ |
-| 65,536 | 1.34 GB | 0.67 GB | ~2.1 GB | ✓ |
-| 98,304 | 2.01 GB | 1.01 GB | ~3.1 GB | ✗ |
-| 131,072 | 2.68 GB | 1.34 GB | ~4.1 GB | ✗ |
-| 262,144 | 5.37 GB | 2.68 GB | ~8.4 GB | ✗ |
+| 65,536 | 1.35 GiB | 0.63 GiB | ✓ verified on the card | ✓ |
+| 131,072 | 2.70 GiB | 1.25 GiB | ✓ (1.4 GiB to spare) | ✓ |
+| 163,840 | 3.46 GiB | 1.53 GiB | ✓ tight (0.36 GiB) | ✓ |
+| 196,608 | 4.15 GiB | 1.84 GiB | ✗ (the drafter check) | ✓ |
+| 262,144 | 5.40 GiB | 2.50 GiB | ✗ | ✗ the trunk check alone: 6.40 > 6.02 |
 
-So the honest ceiling today is **~64–80K with the drafter, ~96–112K without it** — the engine
-accepts up to 262,144 and the budget check says what the card holds, with `need`/`free` in the
-error. **A true 256K does not fit on this card, f16 or q8**: the q8 KV (`KVQ8` specialization,
-10.9 KB/cell) still needs ~5.9 GB with the drafter and ~3.2 GB without. The path is tiered KV —
+So the honest ceiling today is **~160K with the drafter, ~225K without it** — the engine accepts
+up to 262,144 and the budget check says what the card holds; a context that does not fit fails
+the boot fast: the error names `need`/`free` and (since this round) the `--ctx`, and the start
+scripts watch the log — the worker keeps the listener up model-less by design (`Unavailable`,
+retrying per request), so the log is the signal. **A true 256K does not fit on this card**: it
+misses by 0.38 GiB even without the drafter. The q8 KV (`KVQ8` specialization, ≈ 11 KB/cell →
+the trunk at 262,144 ≈ 3.0 GiB) would fit 256K without the drafter with room to spare, but that
+is a project (the prep q8 form, the arena layout, a parity run) and it moves the numbers a
+little. With the drafter, 256K needs tiered KV —
 the Qwen4 route's ring-on-card + host planes (`attn_sparse` already carries the hooks: `kh`/`vh`,
 TODO T2/T3) — plus a drafter fix (its 2.68 GB of KV is whole-context on the card: a windowed or
 q8 drafter). Both are projects, not knobs.

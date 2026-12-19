@@ -60,6 +60,8 @@ if [[ -z ${BENCH_SERVER:-} ]]; then
     trap 'kill $SRV 2>/dev/null; wait $SRV 2>/dev/null' EXIT
     for i in $(seq 1 900); do
         grep -q "MiniCPM model loaded" "$OUT.log" && break
+        # a load failure leaves the server alive but model-less; the log is the only signal
+        grep "^engine: " "$OUT.log" | grep -qv "loaded in" && { echo "the engine errored at boot:"; tail -8 "$OUT.log"; exit 1; }
         grep -q "listening on" "$OUT.log" && ! grep -q "MiniCPM model loaded" "$OUT.log" && sleep 1
         kill -0 $SRV 2>/dev/null || { echo "the server died at boot:"; tail -5 "$OUT.log"; exit 1; }
         sleep 1

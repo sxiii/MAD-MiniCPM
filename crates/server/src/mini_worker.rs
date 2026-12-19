@@ -128,7 +128,14 @@ fn serve(
         false,
         opt.batch,
     )
-    .map_err(crate::engine_worker::failure)?;
+    .map_err(|e| match e {
+        // the ctx-scaled arena is the budget's first casualty: name the knob that frees it
+        gpu::Error::OutOfBudget { .. } => Failure::Unavailable(format!(
+            "cannot load at ctx {}: {e} — the context does not fit the card; a smaller --ctx does (research/01 §25)",
+            opt.ctx
+        )),
+        e => crate::engine_worker::failure(e),
+    })?;
     // the drafter borrows its model and weights, so they outlive the driver
     let dmodel = match &opt.drafter {
         Some(dp) => Some(

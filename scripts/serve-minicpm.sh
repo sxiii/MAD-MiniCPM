@@ -74,10 +74,14 @@ if [ "${SERVE_KEEP:-0}" != "1" ]; then
     trap 'kill $SRV 2>/dev/null; wait $SRV 2>/dev/null' EXIT
 fi
 
-# wait for the listener and the model load (the load is minutes: 17.4 GiB over PCIe)
+# wait for the listener and the model load. Fail fast on a bad boot: a load failure (a context
+# the card does not hold, a missing file) leaves the server ALIVE but model-less — the listener
+# stays up and retries per request — so the log is the only signal, and a dead process is caught
+# by kill -0. Any "engine: ..." line that is not a "loaded in" line is a boot error.
 for i in $(seq 1 900); do
     grep -q "MiniCPM model loaded" "$LOG" && break
-    grep -q "amd-engine-server:" "$LOG" && ! grep -q "listening on" "$LOG" && { echo "server died:"; tail -5 "$LOG"; exit 1; }
+    grep "^engine: " "$LOG" | grep -qv "loaded in" && { echo "the engine errored at boot:"; tail -8 "$LOG"; exit 1; }
+    kill -0 $SRV 2>/dev/null || { echo "server died:"; tail -5 "$LOG"; exit 1; }
     sleep 1
 done
 grep -q "MiniCPM model loaded" "$LOG" || { echo "the model did not load in 900 s"; tail -5 "$LOG"; exit 1; }

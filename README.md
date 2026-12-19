@@ -47,12 +47,13 @@ host-only, no card needed. `--help` lists everything; the Qwen4-only knobs (`--s
 ## Context
 
 `--ctx` runs 1 to 262,144 — the model's native context (the scripts keep the 4096 default;
-override with `SRV_ARGS="--ctx 65536"`). How much actually fits is the card's budget check at
-load: the KV costs ~20 KB/token for the trunk and ~10 KB/token for the drafter, so on a 24 GB
-card the practical ceiling is ~64–80K with `--drafter` and ~96–112K without it. Beyond ~16K the
+override with `CTX=65536` or `SRV_ARGS="--ctx 65536"`). How much actually fits is the card's
+budget check at load, which fails the boot fast with `need`/`free`: the trunk arena costs ~22
+KB/token, the drafter's KV ~10 KB/token, and on the measured card (6.0 GiB free after the
+weights) the practical ceiling is ~160K with `--drafter` and ~225K without it. Beyond ~16K the
 decode slows with the context — the attention is dense O(ctx) and the drafter scans the whole
-history each round. A full 256K needs tiered (host-offloaded) KV, which the main MAD-Engine has
-and this route does not yet (research/01 §25).
+history each round. A full 256K needs tiered (host-offloaded) KV or q8 KV, which this route does
+not have yet (research/01 §25).
 
 ## The control center (TUI)
 
