@@ -14,7 +14,7 @@ pub(in crate::api) const PAD: &str = "<|image_pad|>";
 /// the template's; [`Shield::lift`] then puts the text back and says which pad is which.
 pub(in crate::api) struct Shield {
     /// A text that no string of the request holds.
-    stand_in: String,
+    pub(super) stand_in: String,
 }
 
 fn any_string(v: &Value, f: &mut impl FnMut(&str) -> bool) -> bool {
