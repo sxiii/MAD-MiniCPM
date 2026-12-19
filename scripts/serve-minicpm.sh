@@ -51,10 +51,13 @@ open(sys.argv[1], "wb").write(png)
 print(f"wrote {sys.argv[1]} ({len(png)} bytes)")
 EOF
 
+# extra server args, as in the bench script (e.g. SRV_ARGS="--round-log /tmp/rounds.jsonl")
+SRV_ARGS=${SRV_ARGS:-}
+
 # --preload: the 17.4 GiB load happens before the first request, so the smoke's first curl
 # measures generation, not the load
 "$BIN" --model "$MODEL" --mmproj "$MMPROJ" --drafter "$DRAFTER" \
-    --ctx 4096 --port "$PORT" --no-hud --preload \
+    --ctx 4096 --port "$PORT" --no-hud --preload $SRV_ARGS \
     >"$LOG" 2>&1 &
 SRV=$!
 if [ "${SERVE_KEEP:-0}" != "1" ]; then
