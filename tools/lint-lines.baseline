@@ -10,4 +10,3 @@
 431 crates/server/src/engine_worker/run.rs
 1052 crates/server/src/hud.rs
 - crates/tokenizer/src/unicode_data.rs
-792 crates/vision/src/minicpmv.rs
