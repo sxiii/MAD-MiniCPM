@@ -32,6 +32,8 @@ pub(super) struct PassOut {
     pub prompt_s: f64,
     pub predicted_s: f64,
     pub round_ms: Vec<f32>,
+    /// One entry per spec round (item 3's round log); the two passes concatenate them.
+    pub rounds: Vec<crate::rounds::MiniRound>,
     pub eog_hit: bool,
     pub sink_stopped: bool,
     pub first_s: f64,
@@ -145,6 +147,7 @@ pub(super) fn run(
     let mut generated: Vec<u32> = Vec::new();
     let mut sent = 0usize;
     let mut round_ms: Vec<f32> = Vec::new();
+    let mut log: Vec<crate::rounds::MiniRound> = Vec::new();
     let mut eog_hit = false;
     let mut first_s = 0.0f64;
     if let Some(t) = first {
@@ -180,6 +183,18 @@ pub(super) fn run(
         fresh(&mut *params, &mut *rng, &hist);
         if let Some(round) = gpu_stop!(shop.driver.round(anchor, cell, &params, cell)) {
             round_ms.push(round.round_s as f32 * 1e3);
+            // the round log (item 3): the facts the round already carries — `pos` is the cell the
+            // window started at, `drafted` the proposals the window verifies, `accepted` the
+            // confirmed drafts (the correcting/bonus column is not a confirmation)
+            log.push(crate::rounds::MiniRound {
+                pos: cell,
+                drafted: round.draft.proposals.len() as u32,
+                accepted: round.taken.len().saturating_sub(1) as u32,
+                match_k: round.confirmed as u32,
+                draft_ms: round.draft_s as f32 * 1e3,
+                verify_ms: round.window_s as f32 * 1e3,
+                round_ms: round.round_s as f32 * 1e3,
+            });
             cell += round.taken.len() as u32;
             for &t in &round.taken {
                 if shop.stop.contains(&t) {
@@ -240,6 +255,7 @@ pub(super) fn run(
         prompt_s,
         predicted_s,
         round_ms,
+        rounds: log,
         eog_hit,
         sink_stopped,
         first_s,

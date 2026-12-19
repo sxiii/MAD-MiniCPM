@@ -42,6 +42,8 @@ pub struct MiniOptions {
     /// [`engine::minicpm::WIN_COLS`], and a batch of N fills all N slots (the prompt scratch is
     /// slot 0 until the last job moves into it).
     pub batch: u32,
+    /// The per-round log file (item 3): one JSON line per spec round, appended to. `None` = off.
+    pub round_log: Option<PathBuf>,
     /// The control center's shared state; `None` = no HUD.
     pub hud: Option<Arc<std::sync::Mutex<crate::hud::HudState>>>,
 }
@@ -71,6 +73,8 @@ struct Shop<'g, 'm> {
     tower: Option<Tower>,
     /// The last conversation's decoder state, for prefix reuse (phase 8, item 8).
     cache: PrefixCache,
+    /// The per-round log (item 3, `--round-log`): one JSON line per spec round. `None` = off.
+    round_log: Option<std::io::BufWriter<std::fs::File>>,
     idle: Option<Duration>,
     hud: Option<Arc<std::sync::Mutex<crate::hud::HudState>>>,
     /// Seconds of the load, for the first job that reports.
@@ -177,6 +181,9 @@ fn serve(
         driver,
         tower,
         cache: PrefixCache::new(),
+        // the round log is reported, not fatal (as on the Qwen4 route): an unopenable path just
+        // turns the log off for the session
+        round_log: opt.round_log.as_deref().and_then(crate::rounds::open),
         idle: opt.idle,
         hud: opt.hud.clone(),
         load_s: if waited { load_s } else { 0.0 },

@@ -31,7 +31,6 @@ const QWEN4_ONLY: &[&str] = &[
     "--kv",
     "--kv-hot",
     "--seqs",
-    "--round-log",
     "--expert-heat",
 ];
 
@@ -114,6 +113,9 @@ pub fn serve(path: PathBuf, a: &[String]) {
         vision: images.options,
         drafter,
         batch,
+        // the round log (item 3): one JSON line per spec round; an unopenable path is reported
+        // by the worker, not fatal
+        round_log: arg("--round-log").map(PathBuf::from),
         hud: None,
     };
     // The control center, as on the Qwen4 route: a terminal screen, `x` ends the server.

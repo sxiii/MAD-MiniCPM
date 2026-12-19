@@ -1182,3 +1182,22 @@ force shut. So item 2's two-pass path is **dormant for this GGUF**: correct (5 h
 API plumbing is the Qwen4 `budget::run` contract), but unreachable until a template that ends the
 prompt with `</think>` is used (the http.rs fixture's template does exactly that). Not worth patching the model file or adding a template-override flag for; if a thinking-enabled MiniCPM export ever appears, the check is one curl away.
 
+
+## 22. Item 3 — the round log (shipped)
+
+`--round-log FILE` left the Qwen4-only refusal list and now works on the MiniCPM route: one JSON
+line per spec round, appended after the request, in `rounds::write_rounds`'s shape minus the
+Qwen4-only fields (source, region, margins, alt1/rej1 — no MiniCPM counterpart). The per-round
+facts all ride on `RoundOut` already — `pos` the cell the window started at, `drafted` the
+proposals the window verifies (`cols - 1`), `accepted` the confirmed drafts (the correcting/bonus
+column is not a confirmation), `match_k` the confirmed prefix, and the three clocks
+(`draft_ms`/`verify_ms`/`round_ms`). No engine change; `pass.rs` collects them into
+`PassOut.rounds`, `gen_one` writes both passes' rounds in order (a budgeted generation logs pass
+one's think rounds and pass two's answer rounds back to back). Plain runs (no drafter) and the
+batch path (never touches the drafter) log nothing, as on Qwen4. `rounds::MiniRound` +
+`write_minicpm_rounds`, two host tests; server lib 76. An unopenable path is reported, not fatal
+(`rounds::open`'s contract, unchanged).
+
+On-card check: `SRV_ARGS="--round-log /tmp/rounds.jsonl"` on the bench script, then the file
+grows one line per round — `pos` advancing by `taken`, `accepted <= drafted`, the ms fields
+sane against `round_ms` from the bench summary.

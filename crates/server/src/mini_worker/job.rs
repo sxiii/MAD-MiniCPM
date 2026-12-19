@@ -182,6 +182,7 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
     // an image request keeps the v1 cut. Pass two re-feeds prompt+think+forced as its prompt and
     // resumes from pass one's snapshot (the prefix cache), so the re-feed costs the few tokens
     // after the boundary; its RNG restarts at the request seed, aligned like any resumed request
+    let mut extra_rounds: Vec<crate::rounds::MiniRound> = Vec::new();
     if let Some(b) = req.think_budget.as_ref() {
         let spent = track.as_ref().is_some_and(|t| t.spent);
         let sent = think.len() + b.forced.len();
@@ -213,7 +214,7 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
             let rest = req.max_tokens - sent;
             if feeds && !stopped && prompt2.len() + rest <= shop.ctx as usize {
                 let mut rng2 = Mt19937::new(seed);
-                let p2 = pass_stop!(
+                let mut p2 = pass_stop!(
                     pass::run(
                         shop,
                         &prompt2,
@@ -235,10 +236,16 @@ pub(super) fn gen_one(shop: &mut Shop<'_, '_>, job: Job) -> Result<(), Failure> 
                 out.predicted_s += p2.predicted_s;
                 out.prompt_s += p2.prompt_s;
                 out.round_ms.extend(p2.round_ms);
+                extra_rounds.append(&mut p2.rounds);
                 out.generated.extend_from_slice(&p2.generated);
                 out.eog_hit = p2.eog_hit;
             }
         }
+    }
+    // the round log (item 3): one JSON line per spec round, both passes' rounds in order
+    if let Some(f) = shop.round_log.as_mut() {
+        out.rounds.extend(extra_rounds);
+        crate::rounds::write_minicpm_rounds(f, req.prompt.len(), seed, &out.rounds);
     }
     let (drafted, accepted) = shop.driver.draft_counts();
     let st = GenStats {
