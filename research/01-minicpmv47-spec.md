@@ -1225,3 +1225,11 @@ pays MS per request — that is what `--coalesce 0` is for.
 **The check** (on-card, `MODES=text`): the CONCUR=8 bench with `SRV_ARGS="--batch 4"` (window 8)
 vs `SRV_ARGS="--batch 4 --coalesce 0"` — the aggregate should rise toward the steady state and
 the late ttfts (327 ms in run 20261219-003808) should drop to the first-batch ttft.
+
+**The measurement note (run 20261219-013746)**: the A/B was first run in `MODES=text`, which is
+strictly sequential (one request at a time) — the knob cannot show there, and it did not: decode
+and the reported ttft identical (82.5 vs 82.6 ms median). The +8 ms solo cost *was* paid, but
+`ttft_ms` is `first_s` — the worker's own time, excluding the queue (`queue_s` is separate, and
+`tools/bench-minicpm.py` does not record it). The effective config is verifiable host-side:
+`--print-config` now reports `batch` and `coalesce_ms` (`--batch 4` → `coalesce_ms: 8`). The
+burst test is `MODES=concurrent`, the mode whose aggregate the knob exists for.

@@ -201,6 +201,8 @@ pub fn serve(path: PathBuf, a: &[String]) {
         "no_tools_note": app.no_tools_note,
         "stream_whole": app.stream_whole,
         "ctx": ctx,
+        "batch": batch,
+        "coalesce_ms": opt.coalesce.map(|d| d.as_millis()),
         "idle_unload_s": opt.idle.map(|d| d.as_secs()),
         "model": path.file_name().map(|n| n.to_string_lossy()),
     });
