@@ -42,6 +42,10 @@ pub struct MiniOptions {
     /// [`engine::minicpm::WIN_COLS`], and a batch of N fills all N slots (the prompt scratch is
     /// slot 0 until the last job moves into it).
     pub batch: u32,
+    /// The coalescing window (research/01 §20): after the first arrival of a batch, the drain
+    /// waits this long per slot for the requests arriving together instead of taking only what
+    /// is already in the queue. `None` = start at once.
+    pub coalesce: Option<Duration>,
     /// The per-round log file (item 3): one JSON line per spec round, appended to. `None` = off.
     pub round_log: Option<PathBuf>,
     /// The control center's shared state; `None` = no HUD.
@@ -71,6 +75,8 @@ struct Shop<'g, 'm> {
     stop: Vec<u32>,
     driver: Driver<'g, 'm>,
     tower: Option<Tower>,
+    /// The coalescing window of the batch drain (§20); `None` = the queue is drained as-is.
+    coalesce: Option<Duration>,
     /// The last conversation's decoder state, for prefix reuse (phase 8, item 8).
     cache: PrefixCache,
     /// The per-round log (item 3, `--round-log`): one JSON line per spec round. `None` = off.
@@ -180,6 +186,7 @@ fn serve(
         stop,
         driver,
         tower,
+        coalesce: opt.coalesce,
         cache: PrefixCache::new(),
         // the round log is reported, not fatal (as on the Qwen4 route): an unopenable path just
         // turns the log off for the session
@@ -205,11 +212,12 @@ fn serve(
 }
 
 /// The job loop: `next` first, then the channel until an unload, an idle timeout or a closed
-/// channel. While a batch cap is set ([`MiniOptions::batch`]), the queue is drained without
-/// blocking and the jobs that arrived together are generated together ([`job::gen_batch`]); at
-/// cap 1 (or with an image in the batch) the loop is the one-sequence [`job::gen_one`]. An
-/// unload stays in `next` — [`crate::engine_worker::run_loop`] acknowledges it after the
-/// teardown.
+/// channel. While a batch cap is set ([`MiniOptions::batch`]), the queue is drained and the jobs
+/// that arrived together are generated together ([`job::gen_batch`]); with a coalescing window
+/// ([`MiniOptions::coalesce`], §20) the drain also waits that long per slot so a burst packs the
+/// first batch instead of one request running a generation solo. At cap 1 (or with an image in
+/// the batch) the loop is the one-sequence [`job::gen_one`]. An unload stays in `next` —
+/// [`crate::engine_worker::run_loop`] acknowledges it after the teardown.
 fn serve_jobs(
     shop: &mut Shop<'_, '_>,
     rx: &Receiver<Command>,
@@ -243,11 +251,17 @@ fn serve_jobs(
             job.sink.finish(Ok(GenStats::default()));
             continue;
         }
-        // the batch drain: what is already in the queue joins this round's generation
+        // the batch drain: what is already in the queue joins this round's generation. With a
+        // coalescing window (§20) each slot also waits that long for the requests arriving
+        // together — the burst packs the first batch instead of one request running solo
         let mut jobs = vec![job];
         let mut unload: Option<Command> = None;
         while jobs.len() < cap {
-            match rx.try_recv() {
+            let got: Result<Command, ()> = match shop.coalesce {
+                Some(w) => rx.recv_timeout(w).map_err(|_| ()),
+                None => rx.try_recv().map_err(|_| ()),
+            };
+            match got {
                 Ok(Command::Gen(j)) => {
                     if j.cancel.load(Ordering::Relaxed) {
                         j.sink.finish(Ok(GenStats::default()));

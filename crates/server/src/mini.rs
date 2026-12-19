@@ -104,6 +104,15 @@ pub fn serve(path: PathBuf, a: &[String]) {
             engine::minicpm::WIN_COLS
         ));
     }
+    // the coalescing window (research/01 §20): after the first arrival the drain waits this long
+    // for the requests arriving together, so the first batch fills the cap instead of one request
+    // running a whole generation solo. 8 ms with --batch > 1 by default; 0 (or no batch) = at once
+    let coalesce_ms = match arg("--coalesce") {
+        Some(v) => v.parse::<u64>().unwrap_or_else(|e| crate::die(format!("--coalesce: {e}"))),
+        None if batch > 1 => 8,
+        _ => 0,
+    };
+    let coalesce = (coalesce_ms > 0).then(|| std::time::Duration::from_millis(coalesce_ms));
     let mut opt = MiniOptions {
         ctx,
         reserve: 1 << 30,
@@ -113,6 +122,7 @@ pub fn serve(path: PathBuf, a: &[String]) {
         vision: images.options,
         drafter,
         batch,
+        coalesce,
         // the round log (item 3): one JSON line per spec round; an unopenable path is reported
         // by the worker, not fatal
         round_log: arg("--round-log").map(PathBuf::from),

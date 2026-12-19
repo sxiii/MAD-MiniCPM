@@ -52,6 +52,9 @@ Model and endpoint
   --batch N            MiniCPM engine: sequence slots of one interleaved forward — requests that
                        arrive together decode in one batch (1 to 4, default 1 = serialized);
                        text-only, no speculation in the batch
+  --coalesce MS        MiniCPM engine: after the first arrival, wait this long for the requests
+                       arriving together so the first batch fills the cap instead of one running
+                       solo (default 8 with --batch > 1; 0 starts at once; a lone request pays MS)
   --image-min-tokens N, --image-max-tokens N
                        resize targets, 8 to 4096 (1024 both). Grid rounding can exceed the target.
   --image-strict-max   fit oversized grids within --image-max-tokens, even below the minimum target
@@ -119,8 +122,9 @@ The model is opened at start and loaded into VRAM by the first chat request (--p
 ";
 
 /// Options that take a value.
-const VALUES: [&str; 38] = [
+const VALUES: [&str; 39] = [
     "--batch",
+    "--coalesce",
     "--ngram",
     "--lora",
     "--park",

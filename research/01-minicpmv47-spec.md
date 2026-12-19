@@ -1201,3 +1201,27 @@ batch path (never touches the drafter) log nothing, as on Qwen4. `rounds::MiniRo
 On-card check: `SRV_ARGS="--round-log /tmp/rounds.jsonl"` on the bench script, then the file
 grows one line per round — `pos` advancing by `taken`, `accepted <= drafted`, the ms fields
 sane against `round_ms` from the bench summary.
+
+## 23. The coalescing window (`--coalesce`, shipped — the §20 knob)
+
+§20 left one measured headroom unshipped: the first request of a burst runs a whole generation
+solo (~1.1 s of the 4.75 s wall in the CONCUR=8 bench) because `serve_jobs` takes the first job
+and drains only what is *already* in the queue — the rest of the burst arrives during that solo
+generation and waits for it to finish. The aggregate reads 326 tok/s against the 619 steady-state
+potential for exactly this shape.
+
+**The knob.** `--coalesce MS`: after the first arrival, the drain waits up to MS per slot
+(`recv_timeout` instead of `try_recv`) for the requests arriving together, so the burst packs the
+first batch to the cap instead of solo + the rest. Default 8 ms when `--batch N` with N > 1,
+`--coalesce 0` = start at once; with no `--batch` nothing changes (the serialized worker never
+drains). A lone request pays MS on its TTFT and nothing else — the decode path is untouched.
+
+**The cost model.** 8 ms against a 79 ms TTFT is +10% on a lone request *in batch mode*; against
+the bench's shape it removes ~1.1 s of solo generation from the wall (the other seven requests
+join the first 4-way batch instead of queueing behind it). The drain's first empty slot pays the
+full window, later ones only what arrives; a steady one-request-at-a-time stream in batch mode
+pays MS per request — that is what `--coalesce 0` is for.
+
+**The check** (on-card, `MODES=text`): the CONCUR=8 bench with `SRV_ARGS="--batch 4"` (window 8)
+vs `SRV_ARGS="--batch 4 --coalesce 0"` — the aggregate should rise toward the steady state and
+the late ttfts (327 ms in run 20261219-003808) should drop to the first-batch ttft.
