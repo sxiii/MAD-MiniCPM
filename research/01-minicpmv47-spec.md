@@ -1233,3 +1233,19 @@ and the reported ttft identical (82.5 vs 82.6 ms median). The +8 ms solo cost *w
 `tools/bench-minicpm.py` does not record it). The effective config is verifiable host-side:
 `--print-config` now reports `batch` and `coalesce_ms` (`--batch 4` → `coalesce_ms: 8`). The
 burst test is `MODES=concurrent`, the mode whose aggregate the knob exists for.
+
+**The A/B (measured, `MODES=concurrent CONCUR=8 N=256`, 2026-12-19)**:
+
+| | `--coalesce 0` | `--coalesce 8` (default with --batch 4) |
+|---|---|---|
+| aggregate | 326 tok/s (4.75 s wall) | **391 tok/s (3.97 s wall)** |
+| per-stream | 240 solo + 155×3 + 190×2 + 2 short | 155×6 + 2 short — no solo run |
+| ttft min / median / max | 87 / 165 / 328 ms | 87 / 212 / 328 ms |
+
+The mechanism is exactly §20's shape: the control's first request runs a whole generation solo
+at the spec rate (240 tok/s) while the other seven queue behind it; with the window the first
+batch fills from the burst, every long stream rides the 4-way batch (155 tok/s each), and the
+solo second disappears — the wall drops 16%. The trade the numbers name: the per-stream peak
+falls from 240 (solo spec) to 155 (batch) — throughput over one user's latency under a burst;
+`--coalesce 0` keeps the old shape, and a bigger window would pack more of the burst at a larger
+ttft for the late arrivals (the 328 ms max is the second batch either way).
