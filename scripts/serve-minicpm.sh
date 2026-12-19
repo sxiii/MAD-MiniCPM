@@ -6,6 +6,8 @@
 #   ./scripts/serve-minicpm.sh             — build, start, smoke, stop
 #   SERVE_KEEP=1 ./scripts/serve-minicpm.sh — leave the server up for manual curl
 #   PORT=8091 ./scripts/serve-minicpm.sh  — another port
+#   CTX=65536 ./scripts/serve-minicpm.sh  — a longer context (the load budget says what fits;
+#                                           SRV_ARGS="--ctx N" works too and wins over CTX)
 #
 # The server log lives in ~/dumps/logs/minicpm-serve-<ts>.log (the model load line and the
 # per-request stats are there). Everything is tee'd; Ctrl-C stops the server.
@@ -53,14 +55,19 @@ EOF
 
 # extra server args, as in the bench script (e.g. SRV_ARGS="--round-log /tmp/rounds.jsonl")
 SRV_ARGS=${SRV_ARGS:-}
+CTX=${CTX:-4096}
 # the control center: off by default (the script reads the server's output); SRV_ARGS="--hud" wins
 HUD_FLAG=--no-hud
 case " $SRV_ARGS " in *" --hud "*) HUD_FLAG=--hud ;; esac
+# the context: the CTX env or 4096; a --ctx inside SRV_ARGS wins — the parser refuses duplicates,
+# so the script's own --ctx steps aside when SRV_ARGS carries one
+CTX_FLAG="--ctx $CTX"
+case " $SRV_ARGS " in *" --ctx "*) CTX_FLAG="" ;; esac
 
 # --preload: the 17.4 GiB load happens before the first request, so the smoke's first curl
 # measures generation, not the load
 "$BIN" --model "$MODEL" --mmproj "$MMPROJ" --drafter "$DRAFTER" \
-    --ctx 4096 --port "$PORT" $HUD_FLAG --preload $SRV_ARGS \
+    $CTX_FLAG --port "$PORT" $HUD_FLAG --preload $SRV_ARGS \
     >"$LOG" 2>&1 &
 SRV=$!
 if [ "${SERVE_KEEP:-0}" != "1" ]; then

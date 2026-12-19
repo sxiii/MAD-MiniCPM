@@ -7,6 +7,7 @@
 #   MODES=text ./scripts/bench-minicpm.sh          — one mode
 #   BENCH_SERVER=http://127.0.0.1:8090 ./scripts/bench-minicpm.sh --no-warmup
 #   SEEDS=9 N=512 ./scripts/bench-minicpm.sh       — deeper reps
+#   CTX=65536 ./scripts/bench-minicpm.sh           — a longer context (SRV_ARGS="--ctx N" wins)
 #
 # The four modes map to the four performance levers:
 #   text/canvas   -> speculation window width, adaptive draft depth (decode tok/s + acceptance)
@@ -28,8 +29,12 @@ TEMP=${TEMP:-0.0}
 CONCUR=${CONCUR:-4}
 # extra server args, e.g. SRV_ARGS="--batch 4" for the batching benchmark (item 9)
 SRV_ARGS=${SRV_ARGS:-}
+CTX=${CTX:-4096}
 HUD_FLAG=--no-hud
 case " $SRV_ARGS " in *" --hud "*) HUD_FLAG=--hud ;; esac
+# a --ctx inside SRV_ARGS wins over CTX — the parser refuses duplicates
+CTX_FLAG="--ctx $CTX"
+case " $SRV_ARGS " in *" --ctx "*) CTX_FLAG="" ;; esac
 URL=${BENCH_SERVER:-http://127.0.0.1:$PORT}
 OUT=$REPO/bench/results/minicpm-$(date +%Y%m%d-%H%M%S).jsonl
 mkdir -p "$REPO/bench/results"
@@ -50,7 +55,7 @@ if [[ -z ${BENCH_SERVER:-} ]]; then
     echo "starting the MiniCPM server on port $PORT (modes: $MODES) …"
     cargo build --release -p server || exit 1
     "$REPO/target/release/amd-engine-server" --model "$MODEL" --mmproj "$MMPROJ" --drafter "$DRAFTER" \
-        --ctx 4096 --port "$PORT" $HUD_FLAG --preload $SRV_ARGS >"$OUT.log" 2>&1 &
+        $CTX_FLAG --port "$PORT" $HUD_FLAG --preload $SRV_ARGS >"$OUT.log" 2>&1 &
     SRV=$!
     trap 'kill $SRV 2>/dev/null; wait $SRV 2>/dev/null' EXIT
     for i in $(seq 1 900); do
