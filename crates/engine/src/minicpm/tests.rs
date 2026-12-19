@@ -75,6 +75,90 @@ fn copy_slot_offsets_are_arena_relative() {
 }
 
 #[test]
+fn max_ctx_is_the_native_context() {
+    // the model's native qwen35moe.context_length; `attn_combine` tiles the chunks, so nothing
+    // in the decoder caps the count but the arena budget
+    assert_eq!(MAX_CTX, 262_144);
+    assert_eq!(MAX_CTX.div_ceil(CHUNK), 4096); // 16 tiles of 256
+}
+
+/// The tiled merge of `kernels/attn_combine.comp` as arithmetic: the workgroup max of the chunk
+/// maxima, then per tile the shared e/l (−1 for an empty chunk) and the ascending-chunk sums,
+/// CB at a time. `part` is f32 [nch][258]: per chunk m, l, then the 256 accumulators. A tile
+/// that covers every chunk is the old single-pass form; the tiled form must match it bit for bit.
+const CB: usize = 11;
+const TILE: usize = 256;
+fn merge_tiled(part: &[f32], nch: usize, tile: usize) -> (f32, Vec<f32>) {
+    let cell = |c: usize| &part[c * 258..c * 258 + 258];
+    let mut mx = f32::NEG_INFINITY;
+    for c in 0..nch {
+        mx = mx.max(cell(c)[0]);
+    }
+    let mut sl = 0.0f32;
+    let mut sa = vec![0.0f32; 256];
+    let mut t0 = 0;
+    while t0 < nch {
+        let tend = (t0 + tile).min(nch);
+        let mut sh_e = vec![-1.0f32; tile];
+        let mut sh_l = vec![0.0f32; tile];
+        for (i, c) in (t0..tend).enumerate() {
+            let m = cell(c)[0];
+            sh_e[i] = if m == f32::NEG_INFINITY { -1.0 } else { (m - mx).exp() };
+            sh_l[i] = cell(c)[1];
+        }
+        let mut c0 = t0;
+        while c0 < tend {
+            for u in 0..CB {
+                let c = (c0 + u).min(tend - 1);
+                if c0 + u >= tend {
+                    break;
+                }
+                let e = sh_e[c - t0];
+                if e < 0.0 {
+                    continue;
+                }
+                sl += e * sh_l[c - t0];
+                for d in 0..256 {
+                    sa[d] += e * cell(c)[2 + d];
+                }
+            }
+            c0 += CB;
+        }
+        t0 += tile;
+    }
+    (sl, sa)
+}
+
+#[test]
+fn tiled_combine_matches_the_single_pass() {
+    let mut state = 0x2545_F491_4481u64;
+    let mut rnd = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+    };
+    for &nch in &[1usize, 64, 255, 256, 257, 1000, 4096] {
+        let mut part = vec![0.0f32; nch * 258];
+        for c in 0..nch {
+            // every 7th chunk empty (m = −inf), as a skipped chunk arrives
+            part[c * 258] = if c % 7 == 3 { f32::NEG_INFINITY } else { rnd() as f32 * 4.0 };
+            part[c * 258 + 1] = 2.0 + rnd() as f32; // l > 0
+            for d in 0..256 {
+                part[c * 258 + 2 + d] = rnd() as f32;
+            }
+        }
+        let (sl1, sa1) = merge_tiled(&part, nch, nch.max(TILE)); // the old single-pass form
+        let (sl2, sa2) = merge_tiled(&part, nch, TILE);
+        assert_eq!(sl1, sl2, "nch {nch}");
+        assert_eq!(sa1, sa2, "nch {nch}");
+        // the merge of live chunks is finite and keeps the accumulator's range
+        assert!(sl2 > 0.0 && sl2.is_finite());
+        assert!(sa2.iter().all(|a| a.is_finite()));
+    }
+}
+
+#[test]
 fn batch_columns_are_the_slots() {
     // wbatch maps slot i to column i: the WSlot list of a k-slot round
     let slots: Vec<WSlot> = (0..4usize).map(|i| WSlot { c0: i as u32, cols: 1, slot: i }).collect();

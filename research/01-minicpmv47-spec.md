@@ -1300,3 +1300,44 @@ new code: `--round-log` (item 3) already emits one JSON line per spec round with
 **The bar**: any change must keep the greedy reference output (the §16 accept rule is
 column-local) and be measured on the same bench shape (text, 5 seeds, N=512) — the plan's whole
 point is to replace guesswork with the decomposition before touching a kernel.
+
+## 25. The context extension to 262,144 (shipped — the kernel side; VRAM decides the rest)
+
+The old cap was one kernel: `attn_combine` held every chunk's softmax state in shared
+(`sh_e[256]` / `sh_l[256]`, `nch <= 256`), so `MAX_CTX = 256 · 64 = 16,384`. Everything else
+was already ctx-generic — `attn_sparse` (DENSE) grids `[nch, cols·2]`, the KV / part / window /
+mpos arenas all scale at load. The kernel now merges **in tiles of 256 chunks**: a thread-strided
+pre-pass takes the workgroup max of the chunk maxima, then each tile's `m`/`l` go to the same 2 KB
+of shared and the sums run in the same ascending-chunk order. One tile (`nch ≤ 256`) walks the
+chunks in exactly the old order — **bit-identical**, so the Qwen4 route (N_CHUNKS = 33) and every
+≤ 16K MiniCPM run keep their bits; the extra cost is one re-read of `m` and one barrier per
+workgroup. `MAX_CTX` is now `4096 · 64 = 262,144`, the model's native `context_length`; the load
+budget check is the only bound left. Host test: `tiled_combine_matches_the_single_pass` (engine
+lib) pins the tiling arithmetic against the single-pass form at 1…4,096 chunks.
+
+**What a context costs on the card** (one sequence): the trunk KV is 20.5 KB/cell (10 attn
+layers × 2 KV heads × 256 dim × f16 × k+v), the DSpark drafter's own KV 10.2 KB/cell (5 layers,
+two planes), the scratch (part × the four window copies + mpos) ≈ 1.3 KB/cell. With the ~2.8 GB
+free on a 24 GB card (20.2 GB of weights + tower + drafter, 1 GB reserve, less with a desktop):
+
+| `--ctx` | trunk KV | + drafter | total | fits |
+|---|---|---|---|---|
+| 16,384 (old cap) | 0.34 GB | 0.17 GB | 0.5 GB | ✓ |
+| 65,536 | 1.34 GB | 0.67 GB | ~2.1 GB | ✓ |
+| 98,304 | 2.01 GB | 1.01 GB | ~3.1 GB | ✗ |
+| 131,072 | 2.68 GB | 1.34 GB | ~4.1 GB | ✗ |
+| 262,144 | 5.37 GB | 2.68 GB | ~8.4 GB | ✗ |
+
+So the honest ceiling today is **~64–80K with the drafter, ~96–112K without it** — the engine
+accepts up to 262,144 and the budget check says what the card holds, with `need`/`free` in the
+error. **A true 256K does not fit on this card, f16 or q8**: the q8 KV (`KVQ8` specialization,
+10.9 KB/cell) still needs ~5.9 GB with the drafter and ~3.2 GB without. The path is tiered KV —
+the Qwen4 route's ring-on-card + host planes (`attn_sparse` already carries the hooks: `kh`/`vh`,
+TODO T2/T3) — plus a drafter fix (its 2.68 GB of KV is whole-context on the card: a windowed or
+q8 drafter). Both are projects, not knobs.
+
+**Speed, honestly**: ≤ 16K is unchanged (bit-identical, one extra pass). Beyond, decode slows
+with the context — the trunk's 10 attn layers are dense O(ctx) (this model has no indexer to
+sparse around) and the drafter scans the whole history every round (`dspark_attn`'s serial
+`nctx` loop). Text prefill feeds token by token (no chunked prefill on this route), so a long
+prompt's TTFT scales linearly; the prefix cache covers the multiturn shape.

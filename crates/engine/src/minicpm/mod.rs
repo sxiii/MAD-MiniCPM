@@ -39,8 +39,10 @@ pub const N_VOCAB: u32 = 248_144;
 pub const N_LAYER: usize = 40;
 /// Dense attention cells per workgroup (the kernel's fixed chunk).
 pub const CHUNK: u32 = 64;
-/// Maximum context for the dense form: `attn_combine` merges at most 256 chunks.
-pub const MAX_CTX: u32 = 256 * CHUNK;
+/// Maximum context for the dense form: the model's native 262,144 cells. `attn_combine` merges
+/// the chunks in tiles of 256, so the chunk count is unbounded; what bounds a context is the
+/// arena budget at load (KV ≈ 20 KB/cell for the trunk, ≈ 10 KB/cell for the drafter).
+pub const MAX_CTX: u32 = 4096 * CHUNK;
 
 /// Step-buffer byte offsets (word 0 = position, word 1 = token id, as in the qwen4exp decoder).
 pub const STEP_PARAMS: u64 = 64;

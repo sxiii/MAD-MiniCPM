@@ -44,6 +44,16 @@ cargo build --release
 host-only, no card needed. `--help` lists everything; the Qwen4-only knobs (`--spec`, `--suffix`,
 `--park`, …) are refused on this route rather than ignored.
 
+## Context
+
+`--ctx` runs 1 to 262,144 — the model's native context (the scripts keep the 4096 default;
+override with `SRV_ARGS="--ctx 65536"`). How much actually fits is the card's budget check at
+load: the KV costs ~20 KB/token for the trunk and ~10 KB/token for the drafter, so on a 24 GB
+card the practical ceiling is ~64–80K with `--drafter` and ~96–112K without it. Beyond ~16K the
+decode slows with the context — the attention is dense O(ctx) and the drafter scans the whole
+history each round. A full 256K needs tiered (host-offloaded) KV, which the main MAD-Engine has
+and this route does not yet (research/01 §25).
+
 ## The control center (TUI)
 
 The server has the same terminal control center as the main MAD-Engine: a redrawn screen with the
