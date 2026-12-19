@@ -34,16 +34,13 @@ mod args;
 mod mini;
 mod mmproj;
 mod ngram;
+mod opts;
 
 use server::api::{App, router};
-use server::engine_worker::{self, Options};
+use server::engine_worker;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-
-fn die(msg: String) -> ! {
-    eprintln!("amd-engine-server: {msg}");
-    std::process::exit(2)
-}
+use opts::die;
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -64,140 +61,22 @@ fn main() {
     };
     let flag = |k: &str| args::options(&a).any(|(key, _)| key == k);
     let parsed = |k: &str, d: &str| arg(k).unwrap_or_else(|| d.to_string());
-    let mut opt = Options::serving();
     // --device, then the MiniCPM-V branch (research/01 §13): its own worker on the same HTTP
-    // layer; the Qwen4 option parsing below never sees it
+    // layer; the Qwen4 option parsing (opts.rs) never sees it
     if mini::route(&a) {
         return;
     }
-    opt.host_expert_layers = parsed("--host-expert-layers", "0")
-        .parse()
-        .ok()
-        .filter(|&n| n <= engine::decode::N_LAYER)
-        .unwrap_or_else(|| die("--host-expert-layers: 0 to 40".into()));
-    if opt.host_expert_layers > 0 {
-        eprintln!(
-            "amd-engine-server: experimental host experts in {} layers, expect slower inference",
-            opt.host_expert_layers
-        );
-    }
-    opt.ctx = match parsed("--ctx", "131072").as_str() {
-        // smaller than every measured configuration: for a desktop that needs the VRAM
-        "16384" => 16384,
-        "32768" => 32768,
-        "65536" => 65536,
-        "98304" => 98304,
-        "131072" => 131072,
-        // tiered K/V cache (TODO T2): the K/V history in host memory, a ring of it on the card
-        "262144" => 262144,
-        // long windows (TODO LW): the ring shrinks with the context, the host K/V grows with it
-        "307200" => 307200,
-        "524288" => 524288,
-        "1048576" => 1048576,
-        o => die(format!(
-            "--ctx {o}: 16384, 32768, 65536, 98304, 131072, 262144, 307200, 524288 or 1048576"
-        )),
-    };
-    let kv = arg("--kv");
-    opt.kv_q8 = args::kv_format(opt.ctx, kv.as_deref()).unwrap_or_else(|e| die(e));
-    // TODO MA2: resident sequences share the card memory of one context
-    opt.seqs = match parsed("--seqs", "1").as_str() {
-        "1" => 1,
-        "2" => 2,
-        o => die(format!("--seqs {o}: 1 or 2")),
-    };
-    let ctx_class = opt.ctx;
-    if let Some(value) = arg("--kv-hot") {
-        if std::env::var_os("KV_HOT").is_some() {
-            die("use either --kv-hot or KV_HOT".into());
-        }
-        opt.hot = args::kv_hot(ctx_class, &value).unwrap_or_else(|e| die(e));
-    } else {
-        (opt.ctx, opt.hot) = engine::decode::seq_room(ctx_class, opt.kv_q8, opt.seqs);
-    }
-    eprintln!(
-        "amd-engine-server: --ctx {ctx_class}, KV {} ({}), {} sequence(s), {} tokens each, {} on GPU per sequence",
-        if opt.kv_q8 { "q8" } else { "f16" },
-        if kv.is_some() { "explicit" } else { "auto" },
-        opt.seqs,
-        opt.ctx,
-        opt.hot
-    );
-    let n: usize = match parsed("--spec", "2").parse() {
-        Ok(d) if d <= 3 => d,
-        _ => die("--spec: 0 to 3".into()),
-    };
-    // margins: two gate depth 2 (default 0.5,1), three gate depth 3 (TODO S2); a count that does not
-    // match the depth is ignored
-    let mut margins = if n == 2 { opt.depth.margins() } else { None };
-    if flag("--no-margins") {
-        margins = None;
-    } else if let Some(m) = arg("--margins") {
-        let v: Vec<f32> = m.split(',').filter_map(|x| x.parse().ok()).collect();
-        if !(2..=3).contains(&v.len()) {
-            die(format!("--margins {m}: two or three numbers, e.g. 0.5,1"));
-        }
-        margins = Some(v);
-    }
-    opt.depth = engine::spec::Depth::from_parts(n, margins.as_deref());
-    // `auto` (the default since TODO C4) needs the marker ids: resolved once the model file is open
-    let suffix_arg = if flag("--no-suffix") {
-        None
-    } else {
-        Some(arg("--suffix").unwrap_or_else(|| "auto".into()))
-    };
-    if let Some(k) = suffix_arg.as_deref().filter(|&k| k != "auto") {
-        let k = k
-            .parse()
-            .ok()
-            .filter(|&k| k >= engine::spec::suffix::KMIN)
-            .unwrap_or_else(|| {
-                die(format!(
-                    "--suffix {k}: auto or a match length of at least 3"
-                ))
-            });
-        opt.suffix = Some(engine::spec::suffix::SuffixPolicy::uniform(k));
-    }
-    let shortlist = parsed("--shortlist", &opt.shortlist.to_string());
-    opt.shortlist =
-        engine::spec::parse_shortlist(&shortlist, opt.depth.drafts()).unwrap_or_else(|e| die(e));
-    opt.idle = args::wait_seconds("--idle-unload", arg("--idle-unload")).unwrap_or_else(|e| die(e));
-    if let Some(n) = arg("--park") {
-        opt.park = n
-            .parse()
-            .ok()
-            .filter(|n| *n <= 64)
-            .unwrap_or_else(|| die("--park: a number from 0 to 64".into()));
-    }
-    if let Some(gib) = arg("--park-budget") {
-        opt.park_budget = gib
-            .parse::<u64>()
-            .ok()
-            .filter(|g| (1..=1024).contains(g))
-            .unwrap_or_else(|| die("--park-budget: GiB, 1 to 1024".into()))
-            << 30;
-    }
-    let resident = engine::decode::resident_host_bytes(opt.ctx, opt.hot, opt.kv_q8, opt.seqs);
-    opt.host_cache_budget = arg("--host-cache-budget")
-        .map(|gib| args::host_cache_budget(&gib, resident).unwrap_or_else(|e| die(e)));
-    opt.preload = flag("--preload");
-    opt.round_log = arg("--round-log").map(std::path::PathBuf::from);
-    opt.expert_heat = arg("--expert-heat").map(std::path::PathBuf::from);
-    opt.lora = arg("--lora").map(std::path::PathBuf::from);
-    let format = parsed("--prefill", "f16");
-    engine::decode::set_prefill_format(
-        engine::decode::PrefillFormat::parse(&format)
-            .unwrap_or_else(|| die(format!("--prefill {format}: f16, dense or split"))),
-    );
-    if let Some(c) = arg("--prefill-chunk") {
-        let n: u32 = c
-            .parse()
-            .unwrap_or_else(|_| die(format!("--prefill-chunk {c}: a number")));
-        engine::decode::set_prefill_chunk(n).unwrap_or_else(|e| die(e));
-    }
-    // image input (TODO V7): the tower's file, and the tokens per image
-    let images = mmproj::plan(&a, opt.ctx).unwrap_or_else(|e| die(e));
-    opt.vision = images.options;
+    let opts::Parsed {
+        mut opt,
+        ctx_class,
+        suffix_arg,
+        shortlist,
+        resident,
+        min_tokens,
+        max_tokens,
+        strict_max,
+        cap,
+    } = opts::build(&a);
     let addr = args::address(&parsed("--host", "127.0.0.1"), &parsed("--port", "8090"));
     // The control center (TODO U1): a redrawn screen when the server runs in a terminal; the
     // llama-swap route pipes its output and never sees it. `--hud` / `--no-hud` override the check.
@@ -329,10 +208,10 @@ fn main() {
         };
         app.vision = Some(server::api::VisionApi {
             tower,
-            min_tokens: images.min,
-            max_tokens: images.max,
-            strict_max: images.strict_max,
-            cap: images.cap,
+            min_tokens,
+            max_tokens,
+            strict_max,
+            cap,
         });
     }
     let special = app.tok.special_ids();
@@ -353,8 +232,8 @@ fn main() {
         "ngram": ngram::metadata(&w, flag("--hash-weights")),
         "mtp_q4k": flag("--mtp-q4k"),
         "mmproj": opt.vision.as_ref().map(|_| true),
-        "image_tokens": opt.vision.as_ref().map(|_| [images.min, images.max, images.cap]),
-        "image_strict_max": opt.vision.as_ref().map(|_| images.strict_max),
+        "image_tokens": opt.vision.as_ref().map(|_| [min_tokens, max_tokens, cap]),
+        "image_strict_max": opt.vision.as_ref().map(|_| strict_max),
         "mtp_block": mtp.name(),
         "reasoning_budget": app.reasoning_budget,
         "no_tools_note": app.no_tools_note,
